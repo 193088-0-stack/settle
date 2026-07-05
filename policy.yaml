@@ -1,0 +1,27 @@
+# Settle — network egress policy (source of truth)
+#
+# This file is the "production intent" doc referenced in SETUP.md / RISKS.md (R1).
+# It is NOT decorative: security/generate-squid-conf.py parses this exact file and
+# regenerates security/squid.conf from it, so the allowlist enforced by the
+# settle-proxy container always matches what's declared here.
+#
+# NemoClaw is unavailable today (R1). Fallback: a Docker squid forward-proxy
+# implements this same allow/deny contract — see security/README.md.
+
+# Note: SETUP.md sketches this block with unquoted "host: x  ports: [..] verbs: [..]"
+# on one line, which reads clearly but is not valid YAML (multiple mapping keys per
+# line need commas/braces). Same fields, same values, same order — written as valid
+# YAML flow-mappings so generate-squid-conf.py can actually parse it.
+network:
+  allow:
+    - { host: api.stripe.com,    ports: [443], verbs: [GET, POST] }
+    - { host: api.twilio.com,    ports: [443], verbs: [GET, POST] }
+    - { host: api.elevenlabs.io, ports: [443], verbs: [GET, POST] }
+    - { host: api.resend.com,    ports: [443], verbs: [POST] }
+  default: deny        # cualquier otro host → 403
+
+credentials:
+  broker: true          # el modelo nunca ve los tokens; el proxy autentica a la salida
+
+observability:
+  atif: true             # trazas vía NeMo Relay

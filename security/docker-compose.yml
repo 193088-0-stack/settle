@@ -1,0 +1,57 @@
+name: settle-sandbox
+
+# Topology (RISKS.md R1 fallback for NemoClaw):
+#
+#   settle-agent  --(only route)-->  settle-proxy  --(egress)-->  internet
+#        |                                |
+#        +---------- settle-sandbox ------+  (internal: true, no default route out)
+#                                          |
+#                                          +----- settle-egress ----> internet
+#
+# settle-agent has NO network other than the internal settle-sandbox network, so
+# its only possible egress is through settle-proxy. settle-proxy is dual-homed:
+# it's reachable from settle-agent on settle-sandbox, and it reaches the real
+# internet on settle-egress. squid.conf (generated from ../policy.yaml) is the
+# allowlist enforced at that single choke point.
+
+networks:
+  settle-sandbox:
+    name: settle-sandbox
+    internal: true          # no default route to the internet — proxy is the only door
+  settle-egress:
+    name: settle-egress      # normal bridge network, this is how the proxy itself reaches the internet
+
+services:
+  settle-proxy:
+    image: ubuntu/squid:latest
+    container_name: settle-proxy
+    networks:
+      - settle-sandbox
+      - settle-egress
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "squid", "-k", "check"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  settle-agent:
+    image: curlimages/curl:latest
+    container_name: settle-agent
+    networks:
+      - settle-sandbox
+    environment:
+      # Only egress path is via the proxy. Nothing forces a real workload to
+      # honor these env vars, which is exactly why settle-sandbox is `internal`:
+      # even a client that ignores http_proxy/https_proxy still can't reach the
+      # internet directly — there's no route.
+      http_proxy: http://settle-proxy:3128
+      https_proxy: http://settle-proxy:3128
+      HTTP_PROXY: http://settle-proxy:3128
+      HTTPS_PROXY: http://settle-proxy:3128
+    entrypoint: ["sleep", "infinity"]
+    depends_on:
+      - settle-proxy
+    restart: unless-stopped

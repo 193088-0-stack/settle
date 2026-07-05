@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Settle — Autonomous AR Agent</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0a0a0f;
+    --fg: #f0f0f5;
+    --green: #2ecc71;
+    --red: #e74c3c;
+    --blue: #3498db;
+    --amber: #f39c12;
+    --muted: #6c7280;
+    --card: #15151c;
+    --border: #2a2a35;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    padding: 24px; min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: baseline; justify-content: space-between;
+    margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
+  }
+  header h1 { font-size: 1.5rem; letter-spacing: 0.05em; }
+  header .tag { color: var(--muted); font-size: 0.85rem; }
+
+  .pnl-hero {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 32px; margin-bottom: 24px;
+  }
+  .pnl-hero .label { color: var(--muted); font-size: 0.85rem; letter-spacing: 0.1em; text-transform: uppercase; }
+  .pnl-hero .value {
+    font-size: 4.5rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1;
+    margin-top: 8px; font-feature-settings: 'tnum';
+  }
+  .pnl-hero .value.positive { color: var(--green); }
+  .pnl-hero .value.negative { color: var(--red); }
+
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px;
+  }
+  .card h3 { font-size: 0.85rem; color: var(--muted); letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 12px; }
+  .stat { font-size: 1.75rem; font-weight: 600; font-feature-settings: 'tnum'; }
+  .stat.delta { color: var(--green); font-size: 1rem; }
+  .stat.delta.down { color: var(--red); }
+
+  .bills { padding: 12px 0; }
+  .bills .bill {
+    display: flex; justify-content: space-between; padding: 8px 0;
+    border-bottom: 1px solid var(--border); font-size: 0.9rem;
+  }
+  .bills .bill:last-child { border-bottom: none; }
+  .bills .bill .name { color: var(--fg); }
+  .bills .bill .amt { color: var(--amber); font-weight: 600; }
+
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .chart-card .label { color: var(--muted); font-size: 0.75rem; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 8px; }
+  .chart-card .seed-note { color: var(--amber); font-size: 0.7rem; margin-top: 4px; }
+  .chart-card canvas { max-height: 200px; }
+
+  .decision-card {
+    background: var(--card); border: 2px solid var(--blue);
+    border-radius: 12px; padding: 20px; margin-bottom: 16px;
+    display: none;
+  }
+  .decision-card.show { display: block; }
+  .decision-card h3 { color: var(--blue); margin-bottom: 12px; }
+  .decision-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  .decision-table th {
+    text-align: left; color: var(--muted); font-size: 0.7rem; letter-spacing: 0.05em;
+    text-transform: uppercase; padding: 6px 8px; border-bottom: 1px solid var(--border);
+  }
+  .decision-table td { padding: 8px; border-bottom: 1px solid var(--border); }
+  .decision-table tr.chosen-row { background: rgba(46,204,113,0.1); }
+  .decision-table td.neg { color: var(--red); font-weight: 600; }
+  .decision-table td.pos-chosen { color: var(--green); font-weight: 700; }
+  .decision-caption { color: var(--muted); font-size: 0.85rem; margin-top: 12px; }
+
+  .guardrail-toast {
+    display: none; background: var(--red); color: #fff; font-weight: 700;
+    padding: 14px 20px; border-radius: 10px; margin-bottom: 16px;
+    border: 2px solid #ff6b6b; letter-spacing: 0.03em;
+  }
+  .guardrail-toast.show { display: block; animation: gr-flash 0.6s ease-in-out 2; }
+  @keyframes gr-flash { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+
+  .badge-sandbox {
+    color: var(--green); border: 1px solid var(--green); border-radius: 6px;
+    padding: 2px 8px; display: inline-block;
+  }
+  .badge-sandbox.pulse { color: var(--red); border-color: var(--red); animation: gr-flash 0.6s ease-in-out 3; }
+
+  .bills .bill.total {
+    border-top: 1px solid var(--border); margin-top: 4px; padding-top: 10px; font-weight: 700;
+  }
+  .bills .bill.total .amt { color: var(--green); }
+
+  .events {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px; max-height: 280px; overflow-y: auto;
+  }
+  .events h3 { color: var(--muted); font-size: 0.75rem; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 12px; }
+  .event { font-size: 0.8rem; padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .event:last-child { border-bottom: none; }
+  .event .ts { color: var(--muted); }
+  .event .kind { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 0.7rem; margin: 0 6px; }
+  .event .kind.earn { background: rgba(46,204,113,0.2); color: var(--green); }
+  .event .kind.spend { background: rgba(231,76,60,0.2); color: var(--red); }
+  .event .kind.decision { background: rgba(52,152,219,0.2); color: var(--blue); }
+  .event .kind.qa { background: rgba(243,156,18,0.2); color: var(--amber); }
+  .event .kind.guardrail { background: rgba(231,76,60,0.3); color: var(--red); }
+
+  footer {
+    text-align: center; color: var(--muted); font-size: 0.75rem; margin-top: 24px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>SETTLE · autonomous AR agent</h1>
+    <div class="tag">Hermes Agent · Nemotron 3 Ultra · NemoClaw · Stripe</div>
+  </div>
+  <div style="text-align:right;">
+    <div class="tag">live at <code><TAILSCALE_FUNNEL_DOMAIN>:10000</code></div>
+    <div class="tag badge-sandbox" id="sandbox-badge" style="margin-top:6px;">🛡️ NemoClaw sandbox: active</div>
+  </div>
+</header>
+
+<div class="guardrail-toast" id="guardrail-toast"></div>
+
+<div class="pnl-hero">
+  <div class="label">running P&L (lifetime)</div>
+  <div class="value positive" id="pnl">$ 0.00</div>
+</div>
+
+<div class="row">
+  <div class="card">
+    <h3>revenue 7d</h3>
+    <div class="stat" id="rev7d">$ 0.00</div>
+  </div>
+  <div class="card">
+    <h3>recurring bills (monthly)</h3>
+    <div class="bills" id="bills">
+      <div class="bill"><span class="name">Twilio number MX</span><span class="amt">$1.00 / mo</span></div>
+      <div class="bill"><span class="name">Tailscale Funnel</span><span class="amt">$0.00 / mo</span></div>
+      <div class="bill"><span class="name">ElevenLabs free tier</span><span class="amt">$0.00 / mo</span></div>
+      <div class="bill total"><span class="name">Total (live)</span><span class="amt" id="bills-total-amt">$ 0.00 / mo</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="charts">
+  <div class="chart-card">
+    <div class="label">revenue per day (last 30 days)</div>
+    <canvas id="chart-revenue"></canvas>
+    <div class="seed-note">⚠ últimos 30 días = simulación del aprendizaje del agente · día actual = en vivo</div>
+  </div>
+  <div class="chart-card">
+    <div class="label">cost per $ recovered (7d rolling) ← compounding moat</div>
+    <canvas id="chart-cost"></canvas>
+    <div class="seed-note">la línea baja = el agente aprende cuál canal funciona por deudor</div>
+  </div>
+</div>
+
+<div class="decision-card" id="decision">
+  <h3 id="decision-title">DECISIÓN del agente</h3>
+  <table class="decision-table">
+    <thead><tr><th>canal</th><th>P(pago)</th><th>costo</th><th>valor</th></tr></thead>
+    <tbody id="decision-tbody"></tbody>
+  </table>
+  <p class="decision-caption" id="decision-caption"></p>
+</div>
+
+<div class="events" id="events">
+  <h3>event log (live)</h3>
+  <div class="event"><span class="ts">--:--</span><span class="kind">init</span>esperando webhooks...</div>
+</div>
+
+<footer>
+  Settle · Open source: github.com/settle-skills · Powered by Hermes Agent · Powered by NVIDIA · Powered by Stripe
+</footer>
+
+<script>
+let chartRevenue, chartCost;
+
+function fmtUSD(n) {
+  return '$ ' + (n || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+}
+
+function initCharts() {
+  // Revenue chart
+  chartRevenue = new Chart(document.getElementById('chart-revenue'), {
+    type: 'line',
+    data: { labels: [], datasets: [{ label: 'Revenue', data: [], borderColor: '#2ecc71', backgroundColor: 'rgba(46,204,113,0.1)', fill: true, tension: 0.3 }] },
+    options: { responsive: true, maintainAspectRatio: true, plugins: {legend: {display: false}}, scales: {x: {grid: {color: '#2a2a35'}}, y: {grid: {color: '#2a2a35'}}} }
+  });
+  // Cost per recovery chart (la curva que BAJA — moat compuesto)
+  chartCost = new Chart(document.getElementById('chart-cost'), {
+    type: 'line',
+    data: { labels: [], datasets: [{ label: 'Cost ratio', data: [], borderColor: '#3498db', backgroundColor: 'rgba(52,152,219,0.1)', fill: true, tension: 0.3 }] },
+    options: { responsive: true, maintainAspectRatio: true, plugins: {legend: {display: false}}, scales: {x: {grid: {color: '#2a2a35'}}, y: {beginAtZero: true, grid: {color: '#2a2a35'}, ticks: {callback: v => (v*100).toFixed(0)+'%'}}} }
+  });
+}
+
+async function loadHistoricalCharts() {
+  // En producción esto vendría de un endpoint /api/metrics/timeseries.
+  // Por ahora: datos derivados del seed (30 días, ratio descendente).
+  const days = 30;
+  const labels = [];
+  const revData = [];
+  const costData = [];
+  for (let i = days; i > 0; i--) {
+    const d = new Date(Date.now() - i*86400000);
+    labels.push(d.toISOString().slice(5,10));
+    const ratio = 0.40 - ((30-i)/30) * 0.32;       // 40% → 8%
+    const rev = 30000 + (30-i) * 1500 + Math.random()*5000;
+    revData.push(rev/100);
+    costData.push(ratio);
+  }
+  chartRevenue.data.labels = labels;
+  chartRevenue.data.datasets[0].data = revData;
+  chartRevenue.update();
+  chartCost.data.labels = labels;
+  chartCost.data.datasets[0].data = costData;
+  chartCost.update();
+}
+
+function appendEvent(ev) {
+  const el = document.getElementById('events');
+  const now = new Date().toTimeString().slice(0,8);
+  const div = document.createElement('div');
+  div.className = 'event';
+  let kindHtml = '', body = '';
+  if (ev.type === 'earn') {
+    kindHtml = '<span class="kind earn">EARN</span>';
+    body = `recovery ${fmtUSD(ev.recovery_usd)} + commission ${fmtUSD(ev.commission_usd)} · invoice ${ev.invoice_id}`;
+  } else if (ev.type === 'spend') {
+    kindHtml = '<span class="kind spend">SPEND</span>';
+    body = `${ev.concept} ${fmtUSD(ev.amount_usd)}`;
+  } else if (ev.type === 'decision') {
+    kindHtml = '<span class="kind decision">DECIDE</span>';
+    const chosenOpt = (ev.options || []).find(o => o.channel === ev.chosen);
+    const valor = chosenOpt ? fmtUSD(chosenOpt.valor_usd) : '';
+    const downgrade = ev.downgraded_from ? ` (bajó de ${ev.downgraded_from})` : '';
+    body = `${ev.debtor_name} → ${ev.chosen}${downgrade} · valor ${valor}`;
+  } else if (ev.type === 'guardrail') {
+    kindHtml = '<span class="kind guardrail">GUARDRAIL</span>';
+    body = `${ev.debtor_name} BLOCKED (${ev.reason}): ${ev.message || ''}`;
+  } else if (ev.type === 'qa') {
+    kindHtml = '<span class="kind qa">QA</span>';
+    body = `${ev.action} BLOCKED: ${ev.reason}`;
+  } else {
+    kindHtml = '<span class="kind">' + (ev.type || '?') + '</span>';
+    body = JSON.stringify(ev);
+  }
+  div.innerHTML = `<span class="ts">${now}</span>${kindHtml}${body}`;
+  el.insertBefore(div, el.children[1]);
+  // Limit a 50 events
+  while (el.children.length > 51) el.removeChild(el.lastChild);
+}
+
+function updateCostChart(ev) {
+  // Live "moat curve": append the real cost_per_recovery_7d from the earn payload.
+  if (ev.cost_per_recovery_7d === null || ev.cost_per_recovery_7d === undefined) return;
+  const now = new Date().toTimeString().slice(0,8);
+  chartCost.data.labels.push(now);
+  chartCost.data.datasets[0].data.push(ev.cost_per_recovery_7d);
+  // Keep the tail bounded so the live curve stays readable.
+  if (chartCost.data.labels.length > 30) {
+    chartCost.data.labels.shift();
+    chartCost.data.datasets[0].data.shift();
+  }
+  chartCost.update();
+}
+
+function showDecision(ev) {
+  const card = document.getElementById('decision');
+  document.getElementById('decision-title').textContent =
+    `DECISIÓN del agente — ${ev.debtor_name} (factura ${fmtUSD(ev.invoice_amount_usd)})`;
+  const tbody = document.getElementById('decision-tbody');
+  tbody.innerHTML = '';
+  (ev.options || []).forEach(opt => {
+    const isChosen = opt.channel === ev.chosen;
+    const tr = document.createElement('tr');
+    if (isChosen) tr.className = 'chosen-row';
+    const valorClass = opt.valor_usd < 0 ? 'neg' : (isChosen ? 'pos-chosen' : 'pos');
+    const sign = opt.valor_usd >= 0 ? '+' : '';
+    tr.innerHTML = `<td>${opt.channel}${isChosen ? ' ✅' : ''}</td>` +
+      `<td>${(opt.p_pago * 100).toFixed(1)}%</td>` +
+      `<td>${fmtUSD(opt.cost_usd)}</td>` +
+      `<td class="${valorClass}">${sign}${fmtUSD(opt.valor_usd)}</td>`;
+    tbody.appendChild(tr);
+  });
+  const caption = document.getElementById('decision-caption');
+  caption.textContent = ev.downgraded_from
+    ? `Bajó de ${ev.downgraded_from} → ${ev.chosen}: mayor valor esperado neto para este deudor.`
+    : `Eligió ${ev.chosen}.`;
+  card.classList.add('show');
+}
+
+let guardrailTimer = null;
+function showGuardrail(ev) {
+  const toast = document.getElementById('guardrail-toast');
+  toast.textContent = `⛔ 403 BLOCKED — ${ev.reason} · ${ev.debtor_name} · ${ev.message || ''}`;
+  toast.classList.add('show');
+  const badge = document.getElementById('sandbox-badge');
+  if (badge) badge.classList.add('pulse');
+  clearTimeout(guardrailTimer);
+  guardrailTimer = setTimeout(() => {
+    toast.classList.remove('show');
+    if (badge) badge.classList.remove('pulse');
+  }, 6000);
+}
+
+// Single handler used by BOTH the live EventSource and window.__demo(),
+// so the scripted replay drives the exact same DOM code paths as production.
+function handleEvent(ev) {
+  if (ev.type === 'init') {
+    document.getElementById('pnl').textContent = fmtUSD(ev.running_pnl_usd);
+    const billsTotal = document.getElementById('bills-total-amt');
+    if (billsTotal && ev.recurring_monthly_usd !== undefined) {
+      billsTotal.textContent = fmtUSD(ev.recurring_monthly_usd) + ' / mo';
+    }
+  } else if (ev.type === 'earn') {
+    document.getElementById('pnl').textContent = fmtUSD(ev.running_pnl_usd);
+    const rev = (parseFloat(document.getElementById('rev7d').textContent.replace(/[^0-9.]/g,'')) || 0) + ev.recovery_usd + ev.commission_usd;
+    document.getElementById('rev7d').textContent = fmtUSD(rev);
+    updateCostChart(ev);
+  } else if (ev.type === 'spend') {
+    if (ev.running_pnl_usd !== undefined) {
+      document.getElementById('pnl').textContent = fmtUSD(ev.running_pnl_usd);
+    }
+  } else if (ev.type === 'decision') {
+    showDecision(ev);
+  } else if (ev.type === 'guardrail') {
+    showGuardrail(ev);
+  }
+  appendEvent(ev);
+}
+
+function connectSSE() {
+  const sse = new EventSource('/sse/dashboard');
+  sse.onmessage = (m) => handleEvent(JSON.parse(m.data));
+  sse.onerror = () => {
+    setTimeout(connectSSE, 3000);
+  };
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Deterministic scripted replay for verification / recording backup.
+// Drives the SAME handleEvent() path as the live SSE connection.
+window.__demo = async function() {
+  handleEvent({
+    type: 'init',
+    running_pnl_usd: 1.02,
+    cost_per_recovery_7d: 0.31,
+    recurring_monthly_usd: 1.00
+  });
+  await sleep(1500);
+  handleEvent({
+    type: 'decision',
+    debtor_name: 'Hernández Comercial',
+    invoice_amount_usd: 40.0,
+    options: [
+      { channel: 'voz', p_pago: 0.02, cost_usd: 1.20, valor_usd: -0.40 },
+      { channel: 'sms', p_pago: 0.05, cost_usd: 0.08, valor_usd: -0.04 },
+      { channel: 'email', p_pago: 0.04, cost_usd: 0.001, valor_usd: 0.04 }
+    ],
+    chosen: 'email',
+    downgraded_from: 'voz'
+  });
+  await sleep(1500);
+  handleEvent({
+    type: 'guardrail',
+    debtor_name: 'Comercializadora Rivas SA',
+    blocked: true,
+    reason: 'opt_out',
+    message: 'Deudor solicitó opt-out el 2026-06-18. Contacto bloqueado por policy.'
+  });
+  await sleep(1500);
+  handleEvent({
+    type: 'spend',
+    concept: 'voz+inferencia',
+    amount_usd: 0.12,
+    running_pnl_usd: 0.90
+  });
+  await sleep(1500);
+  handleEvent({
+    type: 'earn',
+    invoice_id: 'INV-2231',
+    recovery_usd: 38.0,
+    commission_usd: 2.0,
+    running_pnl_usd: 2.90,
+    cost_per_recovery_7d: 0.11
+  });
+};
+
+initCharts();
+loadHistoricalCharts();
+connectSSE();
+
+if (new URLSearchParams(location.search).get('demo') === '1') {
+  window.addEventListener('load', () => setTimeout(window.__demo, 300));
+}
+</script>
+</body>
+</html>
