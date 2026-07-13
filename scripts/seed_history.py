@@ -6,7 +6,7 @@ muestre tendencia descendente (Movimiento 2 del UPGRADES v2).
 Honestidad obligatoria: todos estos rows van con is_seed=1 y el dashboard
 los etiqueta visiblemente como "30 días simulados de aprendizaje del agente".
 
-Uso: python3 seed_history.py /opt/settle/app/settle.db
+Uso: python3 seed_history.py app/settle.db
 """
 
 import sqlite3
@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 random.seed(42)  # reproducible
 
-DB_PATH = sys.argv[1] if len(sys.argv) > 1 else '/opt/settle/app/settle.db'
+DB_PATH = sys.argv[1] if len(sys.argv) > 1 else 'app/settle.db'
 
 con = sqlite3.connect(DB_PATH)
 cur = con.cursor()

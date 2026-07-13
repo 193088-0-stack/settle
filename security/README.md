@@ -1,8 +1,8 @@
 # Settle — egress-allowlist sandbox (security/)
 
-Fallback for **R1** in `RISKS.md`: NemoClaw is not available today. This is a
+Fallback for **R1** in [`../docs/RISKS.md`](../docs/RISKS.md): NemoClaw is not available today. This is a
 Docker squid forward-proxy that enforces the same allow/deny contract declared
-in `/opt/settle/policy.yaml` — a real security boundary, not a mock.
+in `policy.yaml` — a real security boundary, not a mock.
 
 ## Files
 
@@ -79,8 +79,8 @@ server, not a stub).
 ## Regenerating after a policy.yaml change
 
 ```bash
-python3 /opt/settle/security/generate-squid-conf.py
-docker compose -f /opt/settle/security/docker-compose.yml up -d --force-recreate settle-proxy
+python3 security/generate-squid-conf.py
+docker compose -f security/docker-compose.yml up -d --force-recreate settle-proxy
 ```
 
 (`demo-403.sh` does exactly this, every run — so it's always testing the

@@ -1,6 +1,6 @@
 -- Settle DB schema
--- SQLite (file: /opt/settle/app/settle.db)
--- Append-only ledger pattern; nunca UPDATE ni DELETE en ledger.
+-- SQLite (default file: app/settle.db, override with $SETTLE_DB)
+-- Append-only ledger pattern: never UPDATE or DELETE rows in `ledger`.
 
 CREATE TABLE IF NOT EXISTS pymes (
     id TEXT PRIMARY KEY,

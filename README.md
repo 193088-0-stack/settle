@@ -1,80 +1,102 @@
 # Settle
 
-**An autonomous agent that collects its own overdue invoices — and knows when to stop.**
+**An autonomous accounts-receivable agent that collects overdue invoices — and knows when not to.**
 
-Settle runs accounts-receivable follow-up for a small business: it chases overdue
-invoices by email, SMS, or voice call, picks the cheapest channel that is likely to
-work for each debtor, pays for its own usage (Twilio, ElevenLabs, LLM inference) out
-of a live ledger, and takes a real success commission through Stripe. When chasing a
-debtor costs more than it is expected to recover, it downgrades the channel on its
-own instead of burning margin.
+<p>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square&logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-SSE-009688?style=flat-square&logo=fastapi&logoColor=white">
+  <img alt="Stripe" src="https://img.shields.io/badge/Stripe-Connect_·_live_mode-635bff?style=flat-square&logo=stripe&logoColor=white">
+  <img alt="Twilio" src="https://img.shields.io/badge/Twilio-voice-f22f46?style=flat-square&logo=twilio&logoColor=white">
+  <img alt="Sandbox" src="https://img.shields.io/badge/egress-allowlisted-2f855a?style=flat-square&logo=docker&logoColor=white">
+  <img alt="License" src="https://img.shields.io/badge/license-MIT-4a5568?style=flat-square">
+</p>
 
-Built solo in about a week for **Hermes Agent — Accelerated Business**, a hackathon
-by NVIDIA x Stripe x Nous Research (June 2026).
+Most collection bots send more messages when a debtor doesn't pay. Settle does the opposite: it
+prices every action before taking it. It chases overdue B2B invoices by email, SMS or AI voice call,
+pays for its own usage (Twilio, ElevenLabs, LLM inference) out of a live ledger, and takes a real
+success commission through Stripe. When contacting a debtor is expected to cost more than it
+recovers, **it downgrades the channel or skips the outreach entirely** — and books the loss it
+avoided.
 
-## What it does
+Built solo in about a week for **Hermes Agent — Accelerated Business**, a hackathon by
+NVIDIA × Stripe × Nous Research (June 2026). It did not place; the economics engine and the egress
+sandbox are the parts worth reading.
 
-- Scans a seeded ledger for overdue invoices and ranks debtors by expected recovery.
-- Computes unit economics per channel — `amount x P(pay | channel, days overdue) - channel cost`
-  — from empirical outcome data, not a hardcoded heuristic, and picks the best channel
-  or skips outreach entirely if none are profitable.
-- Sends email/SMS and places real voice calls (Twilio + ElevenLabs), always opening
-  with an AI disclosure and an opt-out, and only to consenting, B2B debtors.
-- Verifies every outbound message (consent present, disclosure present, correct
-  amount) before it goes out.
-- Takes payment through Stripe in live mode, reconciles the webhook against the
-  invoice, and streams every spend/earn event to a live P&L dashboard over SSE.
-- Routes its own outbound network calls through an egress allowlist, so it can only
-  reach the handful of services it is supposed to talk to.
+## Why it exists
+
+An agent that spends real money on every action needs a reason to stop. Give an LLM a list of
+overdue invoices and a phone API and it will happily burn $1.20 of voice call chasing a $40
+invoice that was never going to be paid. Settle makes the spend/recover tradeoff an explicit,
+auditable calculation instead of an emergent behavior — the same ledger that pays its bills is the
+one it consults before acting.
+
+## The decision
+
+For each debtor `d` and channel `c ∈ {email, sms, voice}`:
+
+```
+value(d, c) = amount(d) × P_pay(d, c, days_overdue) − cost(c)
+
+choose c* = argmax value(d, c)
+if max value < 0  →  skip paid outreach (free email only)
+```
+
+`P_pay` comes from the `attempts` table — real historical outcomes of previous contact attempts —
+not a hardcoded heuristic. Costs run roughly `voice ≈ $1.20`, `sms ≈ $0.08`, `email ≈ $0.001`,
+plus metered inference. It's a formula, not an `if`: when the numbers say a voice call loses money,
+the agent doesn't place it.
 
 ## How the loop closes
 
 ```
-overdue invoices --> [scan] --> [prioritize: recovery vs. channel cost]
-                                          |
-                        profitable -------+------- not profitable
-                            |                            |
-                      [send / call]                [email only]
-                            |                (loss avoided, on record)
-                            v
-                  debtor pays via Stripe (live)
-                            |
-                            v
-                   webhook --> ledger (+recovered, +commission)
-                            |
-                            v
-                 P&L updates live, funds the next collection
+overdue invoices ──▶ [scan] ──▶ [prioritize: expected recovery vs. channel cost]
+                                             │
+                           profitable ───────┴─────── not profitable
+                               │                            │
+                         [QA gate] ──▶ send / call     free email only
+                         consent ·                   (loss avoided, recorded)
+                         AI disclosure ·
+                         opt-out · amount
+                               │
+                               ▼
+                     debtor pays via Stripe (live mode)
+                               │
+                               ▼
+                   webhook ──▶ signature verified ──▶ ledger
+                               │                (+recovered, +commission)
+                               ▼
+                     P&L updates live over SSE ──▶ funds the next collection
 ```
 
 ## Architecture
 
 | Layer | Role |
 |---|---|
-| Agent core (Hermes) | Runs the loop; loads on-demand skills (`skills/*.md`) for each step |
-| Decision skill | Computes per-channel unit economics from empirical attempt data; the only place a channel gets chosen or skipped |
-| Webhook + dashboard sidecar (FastAPI, `app/sidecar.py`) | Verifies Stripe signatures, updates the ledger, pushes live updates over SSE, serves TwiML audio for calls |
-| Sandbox (`policy.yaml` + `security/`) | Egress allowlist enforced by a Docker/squid proxy on an isolated network — the agent's container has no default route out except through it |
-| Storage | SQLite: `invoices`, `debtors` (consent/opt-out), `ledger` (earn/spend), `attempts` (historical outcomes used to estimate pay probability) |
+| **Agent core** | Runs the loop; loads on-demand skills (`skills/*.md`), one file per capability |
+| **Decision skill** | Per-channel unit economics from empirical attempt data — the only place a channel is chosen or skipped |
+| **QA gate** | Consent on file, AI disclosure present, amount correct — checked *before* anything is sent |
+| **Sidecar** (`app/sidecar.py`) | FastAPI: verifies Stripe webhook signatures, updates the ledger, pushes live P&L over SSE, serves TwiML audio |
+| **Egress sandbox** (`policy.yaml` + `security/`) | Docker + squid proxy on an isolated network — the agent's container has **no default route out** except through the allowlist |
+| **Storage** | SQLite, append-only ledger: `invoices`, `debtors` (consent/opt-out), `ledger` (earn/spend), `attempts` (outcomes → `P_pay`) |
 
-The sandbox is a fallback for NemoClaw (unavailable during the hackathon window): a
-real network-layer boundary, not a mock — see [`security/README.md`](security/README.md)
-for how the allow/deny contract in `policy.yaml` becomes an enforced squid config, and
-why host-level (not verb-level) enforcement is the honest limit for HTTPS traffic.
+The sandbox is not a mock. `policy.yaml` is the source of truth: every allowed host becomes a squid
+ACL, and `network.default: deny` becomes the deny rule. A request to any undeclared host gets a real
+403 — reproduce it with `scripts/demo-403.sh`. Host-level (not verb-level) enforcement is the honest
+limit for HTTPS traffic, and [`security/README.md`](security/README.md) explains why.
 
 ## Stack
 
-Python 3.11, FastAPI + SSE, SQLite, Stripe (live mode, Connect/Checkout), Twilio,
-ElevenLabs, Resend, NVIDIA Nemotron (via NIM) for the one-sentence decision
-justification, Docker + squid for the egress sandbox.
+Python 3.11 · FastAPI + SSE · SQLite · Stripe (live mode, Connect/Checkout) · Twilio (voice) ·
+ElevenLabs (TTS) · Resend (email) · NVIDIA Nemotron via NIM · Docker + squid (egress sandbox).
 
 ## Quick start
 
 ```bash
-git clone <THIS_REPO> settle && cd settle
+git clone https://github.com/Enrique-Omen/settle && cd settle
 python3 -m venv .venv && .venv/bin/pip install fastapi uvicorn stripe
 
-cat > .env <<ENV
-STRIPE_SECRET_KEY=<YOUR_STRIPE_LIVE_KEY>
+cat > .env <<'ENV'
+STRIPE_SECRET_KEY=<YOUR_STRIPE_KEY>
 STRIPE_WEBHOOK_SECRET=<YOUR_STRIPE_WEBHOOK_SECRET>
 TWILIO_ACCOUNT_SID=<YOUR_TWILIO_SID>
 TWILIO_AUTH_TOKEN=<YOUR_TWILIO_TOKEN>
@@ -83,26 +105,30 @@ RESEND_API_KEY=<YOUR_RESEND_KEY>
 NVIDIA_API_KEY=<YOUR_NVIDIA_NIM_KEY>
 ENV
 
-sqlite3 app/settle.db < app/schema.sql
-.venv/bin/uvicorn sidecar:app --app-dir app --host 0.0.0.0 --port 8444
+sqlite3 app/settle.db < app/schema.sql       # schema
+python3 scripts/seed_history.py              # demo business, debtors, attempt history
+.venv/bin/uvicorn sidecar:app --app-dir app --port 8444
 ```
 
-Point a Stripe live webhook (`payment_intent.succeeded`, `charge.succeeded`) at
-`https://<YOUR_DOMAIN>/webhook`, then run `scripts/settle-decide.py` to seed a
-downgrade scenario and see the decision engine work end to end.
+Point a Stripe webhook (`payment_intent.succeeded`, `charge.succeeded`) at
+`https://<YOUR_DOMAIN>/webhook`, then run `scripts/settle-decide.py` to see the decision engine
+choose a channel — and downgrade one debtor to email because the voice call doesn't pay for itself.
 
-## Why this is legally shippable
+## Compliance
 
-Settle only chases a business's own invoices, only with prior consent, always
-discloses that it is an AI assistant, and always offers an opt-out. That keeps it
-out of FDCPA/TCPA territory, which governs third-party consumer debt collection —
-this is B2B, first-party, consent-based follow-up.
+Settle chases a business's **own** invoices, **B2B only**, with prior consent on file. Every message
+opens with an AI disclosure and offers an opt-out, and the QA gate blocks any message missing them.
+That is first-party, consent-based follow-up — outside the FDCPA/TCPA regime that governs
+third-party consumer debt collection.
 
-## More docs
+## Scope of the demo data
 
-[`ARCHITECTURE.md`](ARCHITECTURE.md) - [`BUILD-PLAN.md`](BUILD-PLAN.md) -
-[`SETUP.md`](SETUP.md) - [`RISKS.md`](RISKS.md) - [`security/README.md`](security/README.md)
-- a Spanish-language project log lives in [`README.es.md`](README.es.md).
+The business, its debtors and their invoices are **seeded demo data**
+([`scripts/seed_history.py`](scripts/seed_history.py)) — self-owned and consenting, not third
+parties. The economics engine, the Stripe integration (live mode, real webhook, real commission),
+the voice pipeline and the egress sandbox are real. Nothing here simulates a payment.
 
----
-Built with Claude Code.
+## Docs
+
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/RISKS.md`](docs/RISKS.md) ·
+[`security/README.md`](security/README.md)

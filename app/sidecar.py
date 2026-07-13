@@ -24,11 +24,11 @@ from fastapi.staticfiles import StaticFiles
 import stripe  # pip install stripe
 
 # === Config ===
-DB_PATH = os.getenv('SETTLE_DB', '/opt/settle/app/settle.db')
-STRIPE_KEY = os.getenv('STRIPE_SECRET_KEY', '')             # sk_live_... (Enrique pasa)
-WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', '')     # whsec_... (Enrique pasa)
-EVENT_TOKEN = os.getenv('SETTLE_EVENT_TOKEN', '')           # protege /event y el webhook de prueba
-STATIC_DIR = Path('/opt/settle/app/static')
+DB_PATH = os.getenv('SETTLE_DB', str(Path(__file__).parent / 'settle.db'))
+STRIPE_KEY = os.getenv('STRIPE_SECRET_KEY', '')             # sk_live_...
+WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', '')     # whsec_...
+EVENT_TOKEN = os.getenv('SETTLE_EVENT_TOKEN', '')           # protects /event and the test webhook
+STATIC_DIR = Path(os.getenv('SETTLE_STATIC', str(Path(__file__).parent / 'static')))
 STATIC_DIR.mkdir(exist_ok=True, parents=True)
 
 stripe.api_key = STRIPE_KEY
@@ -187,7 +187,7 @@ async def sse():
 # === Dashboard HTML ===
 @app.get('/', response_class=HTMLResponse)
 async def dashboard_root():
-    p = Path('/opt/settle/app/dashboard.html')
+    p = Path(__file__).parent / 'dashboard.html'
     if p.exists():
         return p.read_text()
     return HTMLResponse('<h1>Settle</h1><p>dashboard.html not found</p>', status_code=200)

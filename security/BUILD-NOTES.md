@@ -1,18 +1,18 @@
 # BUILD-NOTES — Settle egress-allowlist sandbox (R1 fallback)
 
 Built during the final ~4h hackathon crunch, 2026-06-30/07-01, on the server
-`root@<SERVER_IP>`, project `/opt/settle`. Scope: MUST #3 (highest
+`root@<SERVER_IP>`, project `the repo root`. Scope: MUST #3 (highest
 differentiation) — a real egress-allowlist security sandbox standing in for
 NemoClaw per `RISKS.md` R1 ("Docker con egress-allowlist (squid/iptables),
 demostrar 403 a host no permitido, narrar honesto").
 
 Files I own and created (nothing else touched):
-- `/opt/settle/policy.yaml`
-- `/opt/settle/security/generate-squid-conf.py`
-- `/opt/settle/security/squid.conf` (generated artifact)
-- `/opt/settle/security/docker-compose.yml`
-- `/opt/settle/security/README.md`
-- `/opt/settle/scripts/demo-403.sh`
+- `policy.yaml`
+- `security/generate-squid-conf.py`
+- `security/squid.conf` (generated artifact)
+- `security/docker-compose.yml`
+- `security/README.md`
+- `scripts/demo-403.sh`
 
 `app/sidecar.py`, `app/dashboard.html`, `skills/*`, `scripts/seed_history.py`
 were not read for edit purposes beyond a directory listing, and were not
@@ -94,7 +94,7 @@ squid cannot see GET/POST/etc. inside the encrypted tunnel. So:
 
 ## Verification — actually run, not "should work"
 
-Ran `bash /opt/settle/scripts/demo-403.sh` three consecutive times (idempotency
+Ran `bash scripts/demo-403.sh` three consecutive times (idempotency
 check — each run does `python3 generate-squid-conf.py` +
 `docker compose up -d --force-recreate settle-proxy` + `up -d settle-agent`).
 All three runs produced identical verdicts. Clean output of the final run
@@ -103,11 +103,11 @@ All three runs produced identical verdicts. Clean output of the final run
 ```
 ------------------------------------------------------------
 SETTLE SANDBOX DEMO — egress allowlist (RISKS.md R1 fallback for NemoClaw)
-Source of truth: /opt/settle/policy.yaml
+Source of truth: policy.yaml
 ------------------------------------------------------------
 
 [1/5] Regenerating squid.conf from policy.yaml ...
-wrote /opt/settle/security/squid.conf from /opt/settle/policy.yaml
+wrote security/squid.conf from policy.yaml
 
 [2/5] Bringing up settle-sandbox (idempotent: create-if-missing, recreate proxy so config is fresh) ...
       waiting for squid to accept connections ...
@@ -188,9 +188,9 @@ Additional manual checks performed during build (not just the script):
 ## Exact command for camera
 
 ```bash
-bash /opt/settle/scripts/demo-403.sh
+bash scripts/demo-403.sh
 ```
 
 Optional args to swap hosts without editing the script:
-`bash /opt/settle/scripts/demo-403.sh <allowed-host> <blocked-host>`
+`bash scripts/demo-403.sh <allowed-host> <blocked-host>`
 (defaults: `api.stripe.com` / `example.com`).

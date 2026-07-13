@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-generate-squid-conf.py — turns /opt/settle/policy.yaml into security/squid.conf.
+generate-squid-conf.py — turns policy.yaml into security/squid.conf.
 
 policy.yaml is the declared "production intent" (R1 in RISKS.md: NemoClaw is not
 available today, so we fall back to a Docker squid egress-allowlist that enforces
@@ -18,7 +18,7 @@ is exactly what the demo proves (403 on CONNECT to a non-allowlisted host).
 
 Usage:
     python3 generate-squid-conf.py
-        [--policy /opt/settle/policy.yaml]
+        [--policy policy.yaml]
         [--out security/squid.conf]
 """
 import argparse

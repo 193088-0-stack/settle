@@ -1,4 +1,4 @@
-#!/opt/settle/.venv/bin/python
+#!/usr/bin/env python3
 """
 settle-decide.py — WS-E: make the DECISION scene real and data-driven.
 
@@ -23,7 +23,7 @@ What it does (single self-contained run):
      "the brain deciding").
 
 Run:
-    /opt/settle/.venv/bin/python /opt/settle/scripts/settle-decide.py
+    python3 scripts/settle-decide.py
 
 Safe to re-run: seeding is guarded, events are simply re-broadcast.
 """
@@ -45,8 +45,8 @@ from pathlib import Path
 # Config
 # --------------------------------------------------------------------------
 
-DB_PATH = Path('/opt/settle/app/settle.db')
-ENV_PATH = Path('/opt/settle/.env')
+DB_PATH = Path('app/settle.db')
+ENV_PATH = Path('.env')
 HERMES_PATH = Path('/root/.hermes')
 
 SIDECAR_EVENT_URL = 'http://127.0.0.1:8444/event'
@@ -184,7 +184,7 @@ _THINK_RE = re.compile(r'<think>.*?</think>', re.IGNORECASE | re.DOTALL)
 
 
 def _get_nvidia_key() -> str | None:
-    # 1. /opt/settle/.env (autoritativa).
+    # 1. .env (autoritativa).
     try:
         m = re.search(r'^NVIDIA_API_KEY=(nvapi-[A-Za-z0-9_-]+)\s*$', ENV_PATH.read_text(), re.MULTILINE)
         if m: return m.group(1).strip()
@@ -259,7 +259,7 @@ def get_event_token() -> str:
     txt = ENV_PATH.read_text()
     m = re.search(r'^SETTLE_EVENT_TOKEN=(.+)$', txt, re.MULTILINE)
     if not m:
-        raise RuntimeError('SETTLE_EVENT_TOKEN not found in /opt/settle/.env')
+        raise RuntimeError('SETTLE_EVENT_TOKEN not found in .env')
     return m.group(1).strip()
 
 

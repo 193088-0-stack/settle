@@ -94,7 +94,7 @@ def revenue_7d():
 En el setup inicial del demo, seedear 30 días de historia simulada-realista para que la curva `cost_per_recovery_7d` muestre tendencia descendente:
 
 ```python
-# /opt/settle/scripts/seed_history.py
+# scripts/seed_history.py
 import random
 from datetime import datetime, timedelta
 

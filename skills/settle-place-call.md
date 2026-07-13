@@ -30,7 +30,7 @@ if now_local.hour < 8 or now_local.hour > 20:
 
 ### 2. Generar script (lenguaje del deudor)
 
-Cargar `/opt/settle/VOICE-SCRIPT.md` (ver al final de este doc) con substitución de variables:
+Cargar `VOICE-SCRIPT.md` (ver al final de este doc) con substitución de variables:
 - `{debtor_name}`, `{pyme_name}`, `{invoice_id}`, `{amount}`, `{days_overdue}`, `{pay_link}`
 
 Lenguaje según `debtor.language` (`es-MX`, `es-neutral`, `en-US`).
@@ -64,7 +64,7 @@ ledger.insert(kind='spend', concept=f'{VOICE_PROVIDER}_tts',
 ### 4. Servir audio en URL pública (Tailscale Funnel)
 
 ```python
-# Subir audio a /opt/settle/app/static/calls/{take_id}.mp3
+# Subir audio a app/static/calls/{take_id}.mp3
 # URL pública: https://<TAILSCALE_FUNNEL_DOMAIN>:10000/static/calls/{take_id}.mp3
 audio_public_url = f"https://<TAILSCALE_FUNNEL_DOMAIN>:10000/static/calls/{take_id}.mp3"
 ```
@@ -170,7 +170,7 @@ Thank you for your time. Have a good day.
 
 ## Backup obligatorio
 
-**ANTES de grabar el video, generar 1 take pre-grabado** con el script default (deudor ficticio "Padilla SA", factura "INV-0124", monto "$1240 pesos"). Guardarlo en `/opt/settle/app/static/calls/backup-take.mp3`.
+**ANTES de grabar el video, generar 1 take pre-grabado** con el script default (deudor ficticio "Padilla SA", factura "INV-0124", monto "$1240 pesos"). Guardarlo en `app/static/calls/backup-take.mp3`.
 
 En grabación, si la llamada en vivo falla por cualquier razón (Twilio lag, deudor cuelga, EL voz robótica), **cortar inmediatamente al backup** y narrar: *"el take que viene es de una llamada pre-grabada en la ventana de prueba — el deudor consintió, el código es el mismo."*
 

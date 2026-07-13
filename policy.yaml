@@ -1,6 +1,6 @@
 # Settle — network egress policy (source of truth)
 #
-# This file is the "production intent" doc referenced in SETUP.md / RISKS.md (R1).
+# This file is the "production intent" doc referenced in docs/RISKS.md (R1).
 # It is NOT decorative: security/generate-squid-conf.py parses this exact file and
 # regenerates security/squid.conf from it, so the allowlist enforced by the
 # settle-proxy container always matches what's declared here.
