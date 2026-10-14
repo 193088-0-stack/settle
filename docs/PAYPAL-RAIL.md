@@ -85,12 +85,20 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
 - **Model:** `claude-haiku-5-5` over the Messages API (`anthropic-version: 2023-06-01`), stdlib HTTP. Ids, version and
   prices read on platform.claude.com on 2026-10-14 (models overview, versioning, pricing). It receives only the
   debtor's name, the invoice id, the amount and the days overdue, never the email or phone.
-- **Gate (deterministic):** complete (`stop_reason` end_turn), at most 600 characters, the AI disclosure and opt-out
-  text of `skills/settle-qa.md`, the invoice id, no link, email or phone, no threat or pressure word, and every number
-  is a fact (amount, invoice id, days overdue; names are facts too). A rejected draft, an HTTP error, a timeout or no
-  key send the fixed template, which passes the same gate; if even the template fails, nothing is sent. Opt-out or
-  missing consent block before any model call. Then `rails.paypal.qa` runs again and the body is validated against
-  PayPal's spec.
+- **Gate (deterministic):** complete (`stop_reason` end_turn), at most 600 characters, and three sentences verbatim:
+  the AI disclosure with the business name, the amount as `$<amount> USD`, and the opt-out as the last sentence; the
+  invoice id must be there. After removing those, the facts (names with word boundaries, the invoice id) and the days
+  overdue written as `<n> días` / `<n> days`, what is left may hold no digit, no number word (es/en: cardinals,
+  percent, ordinals, half, dozen), no deadline, day, weekday, discount, fee or offer word, no threat or pressure word
+  (with the Spanish mirror: cobranza, despacho, judicial, juicio, juzgado, tribunal, Círculo de Crédito, historial
+  crediticio, reporte), no second AI disclosure, and no link, email or domain. The word checks are lists, so the
+  honest claim is "every digit and every listed word", not "every number". A rejected draft, an HTTP error, a timeout
+  or no key send the fixed template, which passes the same gate; if even the template fails, nothing is sent. Opt-out
+  or missing consent block before any model call. Then `rails.paypal.qa` runs again and the body is validated against
+  PayPal's spec. (Ayanami's review of faf6a49: her 31 probes are tests in `tests/test_note.py`.)
+- **Not built: reading a reply.** The note says "reply STOP", but nothing in rails/, app/ or scripts/ reads replies to
+  a PayPal invoice email (Ayanami's review of faf6a49, note 4). Fine for the sandbox demo; before a real debtor,
+  someone has to read and record them (`debtors.opt_out`).
 - **The agent pays for its words:** every billed call (HTTP 200 with usage), accepted or rejected, is a `spend` row
   in the ledger; the running total of note inference is exactly `-ceil(micro-dollars / 10,000)` cents, checked on
   300 random calls. Haiku 5.5: $0.10 / MTok in and $0.50 / MTok out up to 100,000 prompt tokens.

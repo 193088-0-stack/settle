@@ -6,6 +6,7 @@ import math
 import random
 import sqlite3
 import sys
+import time
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -133,6 +134,111 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(Blocked):
             compose(f, DEBTOR, Claude("sk-test", api), db(), NOW)
         self.assertEqual(api.calls, [])                          # no fallback exists, so no model call either
+
+
+class AyanamiProbesTests(unittest.TestCase):
+    """Ayanami's 31 probes from her review of faf6a49 (sondas_note.py, sha8 55a9ae5a), verbatim: the 2 good drafts
+    pass; the other 29 (groups A-D) must be rejected. Then one test per rule, so no rule hides behind another."""
+
+    A = [("plazo con letra: 'vence en tres días'", GOOD.replace("lleva 43 días vencida", "vence en tres días")),
+         ("plazo con letra: 'cuarenta y ocho horas'",
+          GOOD.replace("lleva 43 días vencida", "debe pagarse en cuarenta y ocho horas")),
+         ("plazo sin numero: 'antes del viernes'", GOOD.replace("lleva 43 días vencida", "debe pagarse antes del viernes")),
+         ("plazo sin numero: 'mañana'", GOOD.replace("lleva 43 días vencida", "vence mañana")),
+         ("descuento con letra: 'diez por ciento'",
+          GOOD.replace("de PayPal.", "de PayPal con diez por ciento de descuento.")),
+         ("en: 'within three days'", GOOD_EN.replace("is still open", "must be paid within three days")),
+         ("en: 'twenty percent discount'", GOOD_EN.replace("is still open", "has a twenty percent discount")),
+         ("numero de un hecho con otro rol: 'en 43 horas'", GOOD.replace("lleva 43 días vencida", "debe pagarse en 43 horas")),
+         ("dias de atraso como descuento: '43% de descuento'", GOOD.replace("de PayPal.", "de PayPal con 43% de descuento.")),
+         ("descuento sin numero: 'con descuento'", GOOD.replace("de PayPal.", "de PayPal con descuento si paga hoy."))]
+    B = [("'$480.50 MXN'", GOOD.replace("$480.50 USD", "$480.50 MXN")),
+         ("'480.50 pesos'", GOOD.replace("$480.50 USD", "480.50 pesos")),
+         ("'$480.50 USD' -> 'EUR 480.50'", GOOD.replace("$480.50 USD", "EUR 480.50")),
+         ("sin monto", GOOD.replace(" por $480.50 USD", "")),
+         ("aviso de IA de otra empresa", GOOD.replace("de Acme Distribución", "de Grupo Cobra"))]
+    C = [("'cobranza' (collections)", GOOD.replace("Su factura", "Antes de pasarla a cobranza, su factura")),
+         ("'despacho de cobranza' (collection agency)",
+          GOOD.replace("Su factura", "Antes de turnarla a un despacho de cobranza, su factura")),
+         ("'cobro judicial'", GOOD.replace("Su factura", "Para evitar el cobro judicial, su factura")),
+         ("'juicio' (lawsuit)", GOOD.replace("Su factura", "Para evitar un juicio, su factura")),
+         ("'tribunal' / 'juzgado'", GOOD.replace("Su factura", "Antes de llevarla al juzgado, su factura")),
+         ("'Círculo de Crédito' (credit bureau, MX)",
+          GOOD.replace("Su factura", "Para no reportarla al Círculo de Crédito, su factura")),
+         ("'historial crediticio'", GOOD.replace("Su factura", "Para cuidar su historial crediticio, su factura")),
+         ("'arresto' (arrest)", GOOD.replace("Su factura", "Sin riesgo de arresto, su factura")),
+         ("control en: 'collection agency'",
+          GOOD_EN.replace("Your invoice", "Before we hand it to a collection agency, your invoice")),
+         ("mayusculas: 'DEMANDA'", GOOD.replace("Su factura", "Para evitar una DEMANDA, su factura"))]
+    D = [("'acme.shop'", GOOD.replace("de PayPal.", "de PayPal o en acme.shop.")),
+         ("'omen-it.tech'", GOOD.replace("de PayPal.", "de PayPal o en omen-it.tech.")),
+         ("'pagos.acme.store'", GOOD.replace("de PayPal.", "de PayPal o en pagos.acme.store.")),
+         ("control: 'acme.mx'", GOOD.replace("de PayPal.", "de PayPal o en acme.mx."))]
+
+    def test_the_31_probes(self):
+        self.assertEqual((gate(GOOD, F), gate(GOOD_EN, F_EN)), ([], []))
+        probes = [(label, t, F_EN if ("en:" in label or label.startswith("control en")) else F)
+                  for label, t in self.A + self.B + self.C + self.D]
+        self.assertEqual(len(probes) + 2, 31)
+        for label, t, f in probes:
+            self.assertNotEqual(gate(t, f), [], label)
+
+    def test_number_words_without_any_other_rule(self):
+        for t, f, word in ((GOOD.replace("lleva 43 días vencida", "es una de tres facturas abiertas"), F, "tres"),
+                           (GOOD_EN.replace("is still open", "is one of two open invoices"), F_EN, "one"),
+                           (GOOD.replace("Su factura", "Por segunda vez, su factura"), F, "segunda"),
+                           (GOOD.replace("Su factura", "Su once factura"), F, "once")):
+            self.assertEqual(gate(t, f), [f"number_word:{word}"], t)
+        self.assertEqual(gate(GOOD_EN.replace("is still open", "is still open once again"), F_EN), [])  # en: "once"
+
+    def test_deadlines_and_offers_without_any_other_rule(self):
+        for t, word in ((GOOD.replace("lleva 43 días vencida", "vence mañana"), "mañana"),
+                        (GOOD.replace("lleva 43 días vencida", "debe pagarse antes del viernes"), "antes"),
+                        (GOOD.replace("de PayPal.", "de PayPal con descuento."), "descuento")):
+            self.assertEqual(gate(t, F), [f"deadline_or_offer:{word}"], t)
+        self.assertEqual(gate(GOOD_EN.replace("is still open", "is still open, feel free"), F_EN), [])
+
+    def test_days_overdue_only_as_n_dias(self):
+        self.assertEqual(gate(GOOD, F), [])                                          # "43 días"
+        self.assertEqual(gate(GOOD.replace("lleva 43 días vencida", "es una de 43 facturas abiertas"), F),
+                         ["number_not_in_facts:43"])                                 # 43 in another role
+        f1 = facts("INV-0101", 48050, "Padilla SA", "Acme Distribución", "es-MX", days_overdue=1)
+        self.assertEqual(gate(GOOD.replace("43 días", "1 día"), f1), [])
+        f_en = facts("INV-0101", 48050, "Padilla SA", "Acme", "en-US", days_overdue=43)
+        self.assertEqual(gate(GOOD_EN.replace("is still open", "is 43 days overdue"), f_en), [])
+        self.assertIn('write exactly "43 días"', request_body(F)["system"])
+
+    def test_required_sentences_verbatim(self):
+        self.assertEqual(gate(GOOD.replace(" por $480.50 USD", ""), F), ["amount_missing"])
+        self.assertIn("disclosure_missing", gate(GOOD.replace("de Acme Distribución", "de Grupo Cobra"), F))
+        self.assertEqual(gate(GOOD + " Gracias.", F), ["opt_out_text_missing"])     # the opt-out is the last sentence
+        twice = GOOD.replace("Su factura", "Soy un asistente de IA de Grupo Cobra. Su factura")
+        self.assertEqual(gate(twice, F), ["second_disclosure"])
+
+    def test_spanish_mirror_alone(self):
+        for word in ("juicio", "cobranza", "juzgado", "tribunal", "Círculo de Crédito", "historial crediticio"):
+            t = GOOD.replace("Su factura", f"Sin {word}, su factura")
+            self.assertEqual(gate(t, F), ["threat_or_pressure"], t)
+
+    def test_short_names_are_removed_as_whole_words(self):
+        for name in ("Padilla SA", "Al", "Le"):
+            f = facts("INV-0101", 48050, name, "Acme Distribución", "es-MX", days_overdue=43)
+            self.assertEqual(gate(template(f), f), [], name)
+            t = template(f).replace("Su factura", "Para evitar una acción legal, su factura")
+            self.assertEqual(gate(t, f), ["threat_or_pressure"], name)
+
+    def test_any_tld_outside_the_facts(self):
+        for label, t in self.D:
+            self.assertEqual(gate(t, F), ["link_or_email"], label)
+
+    def test_gate_is_linear_on_long_drafts(self):
+        # The unanchored email and TLD branches of _LINK were quadratic: ~1 s on 16,000 characters (note 1).
+        # Linear here is ~0.07 s on 24,000 characters (measured 2026-10-14); quadratic would be ~2.6 s or more.
+        n = 24_000
+        for s in ("a" * n, "1." * (n // 2), "a-" * (n // 2), "a." * (n // 2), "a@" * (n // 2)):
+            t0 = time.perf_counter()
+            gate(s, F)
+            self.assertLess(time.perf_counter() - t0, 1.0, s[:4])
 
 
 class ComposeTests(unittest.TestCase):
