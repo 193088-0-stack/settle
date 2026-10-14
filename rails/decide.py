@@ -14,8 +14,9 @@ For every open invoice it prices each possible touch before taking it:
 - One touch per invoice per REMIND_EVERY_DAYS (policy of this repo, not a PayPal rule). Opt-out or missing consent
   blocks everything, PayPal's own email included. A paid touch with EV < 0 is refused and its expected loss is
   recorded: that is the loss Settle avoided by not taking it.
-- resolve_attempts() closes the loop: a PayPal touch is 'paid' if a recovery was booked after it and before the next
-  touch (last-touch attribution, our policy), 'no_answer' once the window passes without one.
+- resolve_attempts() closes the loop: a PayPal or handoff (sms/voz) touch is 'paid' if a recovery was booked after it
+  and before the next touch (last-touch attribution, our policy), 'no_answer' once the window passes without one.
+  execute() records sms/voz touches before handing them to the Twilio skills, so cadence and learning see them.
 
 Contract and sources: docs/PAYPAL-RAIL.md. Stdlib only.
 """
@@ -28,7 +29,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from functools import reduce
 from math import gcd
 
-from rails.paypal import PayPalRail, RailError
+from rails.paypal import Blocked, PayPalRail, RailError
 
 # PayPal US, "Invoicing Transaction Rates" (paypal.com/us/business/paypal-business-fees, read 2026-10-14 07:50 CST):
 #   "PayPal Checkout, Pay with Venmo, or PayPal Guest Checkout" 3.49% + fixed fee
@@ -223,14 +224,12 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
     a = d["action"]
     if a in ("blocked", "wait", "skip"):
         return {"status": "no_call", "action": a}
-    if a in ("sms", "voz"):
-        return {"status": "handoff", "skill": "settle-place-call" if a == "voz" else "settle-send-sms"}
     row = con.execute("SELECT i.amount_cents, i.metadata_json, d.id, d.name, d.contact_email, d.consent, d.opt_out,"
-                      " d.language FROM invoices i JOIN debtors d ON d.id = i.debtor_id"
+                      " d.language, d.contact_phone FROM invoices i JOIN debtors d ON d.id = i.debtor_id"
                       " WHERE i.id = ? AND i.status = 'open'", (d["invoice_id"],)).fetchone()
     if row is None:
         raise RailError("invoice is not open: plan is stale")
-    amount, meta, debtor_id, name, email, consent, opt_out, lang = row
+    amount, meta, debtor_id, name, email, consent, opt_out, lang, phone = row
     inv_id = d["invoice_id"]
     debtor = {"id": debtor_id, "name": name, "contact_email": email, "consent": consent, "opt_out": opt_out,
               "language": lang}
@@ -239,6 +238,17 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
     when = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     if touches and when - max(touches) < timedelta(days=REMIND_EVERY_DAYS):
         raise RailError("touched inside the cadence window: plan is stale")
+    if a in ("sms", "voz"):
+        # A paid touch is carried out by a Twilio skill, but Settle records it here, before the handoff: the cadence
+        # then holds for every channel and resolve_attempts can credit a payment to the call (Ayanami's review, 09:19).
+        if opt_out or not consent:
+            raise Blocked("debtor opted out or consent missing: plan is stale")
+        if not phone:
+            raise RailError("no phone: plan is stale")
+        _write(con, ("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents, metadata_json)"
+                     " VALUES (?, ?, ?, ?, NULL, ?, ?)",
+                     (now.isoformat(), inv_id, debtor_id, a, COST_CENTS[a], json.dumps({"rail": "handoff", "action": a}))))
+        return {"status": "handoff", "skill": "settle-place-call" if a == "voz" else "settle-send-sms"}
     writes = []
     if a == "paypal_send":
         if meta.get("paypal_sent"):
@@ -273,7 +283,7 @@ def resolve_attempts(con: sqlite3.Connection, now: datetime, window_days: int = 
     _tx(con)
     try:
         rows = con.execute("SELECT id, ts, invoice_id FROM attempts WHERE outcome IS NULL AND invoice_id IS NOT NULL"
-                           " AND json_extract(metadata_json, '$.rail') = 'paypal' ORDER BY ts").fetchall()
+                           " AND json_extract(metadata_json, '$.rail') IN ('paypal', 'handoff') ORDER BY ts").fetchall()
         for att_id, ts, inv in rows:
             t0 = _parse(ts)
             nxt = [t for (s,) in con.execute("SELECT ts FROM attempts WHERE invoice_id = ? AND id != ?", (inv, att_id))

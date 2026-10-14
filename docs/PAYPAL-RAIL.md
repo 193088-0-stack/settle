@@ -56,14 +56,20 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
 - **Touches:** the first one is always the PayPal invoice (free; it is the pay link). After that, per invoice, one of
   `paypal_remind` (free), `sms` ($0.08) or `voz` ($1.20), chosen jointly across invoices so that the paid ones fit
   the run's budget (default $0: free touches only). The allocation is an exact multiple-choice knapsack in whole
-  cents, checked against brute force on 300 random instances; ties go to the cheaper touch.
+  cents, checked against brute force on 300 random instances; ties go to the cheaper touch within an invoice (not
+  across invoices: with equal total EV the knapsack may spend more than needed; Ayanami's review, note 3).
+- **Paid touches (sms, voz):** carried out by the Twilio skills (`skills/settle-place-call.md`; the sms skill is not in
+  the repo yet), but `execute` records the touch in `attempts` before the handoff (cost from `COST_CENTS`, outcome
+  open, `rail: handoff`), after re-checking opt-out, consent and phone on fresh data. So the 7-day cadence holds for
+  every channel, and `resolve_attempts` credits a payment that follows a call to the call (Ayanami's review of
+  f3de998: before this, a $2.40 budget could order 3 calls in 3 days on the same invoice).
 - **No data, no spend:** a paid touch needs at least 5 resolved attempts on that channel for that debtor.
 - **Loss avoided:** a paid touch with EV < 0 is refused and listed with its expected loss.
 - **Cadence:** one touch per invoice per 7 days (this repo's policy, not a PayPal rule), in `plan` and again in
   `execute`. Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
   re-runs on fresh debtor data before every PayPal call. A draft left by a failed send is reused, never duplicated.
-- **Learning:** `resolve_attempts` labels PayPal touches `paid` / `no_answer` by last-touch attribution with a fixed
-  7-day window; `P_pay` counts resolved attempts only.
+- **Learning:** `resolve_attempts` labels PayPal and handoff touches `paid` / `no_answer` by last-touch attribution
+  with a fixed 7-day window; `P_pay` counts resolved attempts only. `scripts/paypal-sync.py` runs it after booking.
 - **CLI:** `python3 scripts/paypal-plan.py --demo` (labeled demo data, no network) · `--db app/settle.db` (plan only)
   · `--execute` (sandbox only; needs `PAYPAL_CLIENT_ID` / `PAYPAL_CLIENT_SECRET`; refuses with demo data).
 - **Not verified yet:** whether the sandbox reports fees; PayPal's own fee rounding; the sms/voz costs are the June

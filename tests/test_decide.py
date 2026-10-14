@@ -299,6 +299,54 @@ class ExecuteTests(unittest.TestCase):
                          [("decision", "prioritize_INV-1", 0)])
 
 
+class HandoffTests(unittest.TestCase):
+    """sms and voz are carried out by Twilio skills; Settle records the touch before the handoff (Ayanami, 09:19)."""
+
+    def setUp(self):
+        self.con = db()
+        self.rail = PayPalRail("cid", "secret", transport=FakePayPal())
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        history(self.con, "D1", "voz", 20, 5)
+        history(self.con, "D1", "email", 20, 1)
+
+    def test_a_call_is_recorded_so_the_next_day_waits(self):
+        d = plan(self.con, NOW, budget_cents=120)[0]
+        self.assertEqual(d["action"], "voz")
+        self.assertEqual(execute(self.rail, self.con, d, "", NOW)["status"], "handoff")
+        row = self.con.execute("SELECT channel, outcome, cost_cents, json_extract(metadata_json, '$.rail')"
+                               " FROM attempts WHERE invoice_id = 'INV-1'").fetchall()
+        self.assertEqual(row, [("voz", None, 120, "handoff")])
+        self.assertEqual(plan(self.con, NOW + timedelta(days=1), budget_cents=120)[0]["action"], "wait")
+        with self.assertRaises(RailError):                                          # same decision run twice
+            execute(self.rail, self.con, d, "", NOW + timedelta(hours=1))
+
+    def test_a_payment_after_the_call_is_credited_to_the_call(self):
+        self.con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, metadata_json) VALUES"
+                         " (?, 'INV-1', 'D1', 'email', '{\"rail\": \"paypal\", \"action\": \"paypal_remind\"}')",
+                         ((NOW - timedelta(days=9)).isoformat(),))
+        t_call = NOW - timedelta(days=2)
+        d = plan(self.con, t_call, budget_cents=120)[0]
+        self.assertEqual(execute(self.rail, self.con, d, "", t_call)["status"], "handoff")
+        self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
+                         ((t_call + timedelta(hours=3)).isoformat(),))
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 1, "no_answer": 1, "open": 0})
+        got = dict(self.con.execute("SELECT channel, outcome FROM attempts WHERE invoice_id = 'INV-1'").fetchall())
+        self.assertEqual(got, {"email": "no_answer", "voz": "paid"})
+        p, n = p_pay(self.con, "D1", "voz")
+        self.assertEqual((round(float(p), 4), n), (round(6 / 21, 4), 21))
+
+    def test_fresh_opt_out_or_missing_phone_stop_the_handoff(self):
+        d = plan(self.con, NOW, budget_cents=120)[0]
+        self.con.execute("UPDATE debtors SET opt_out = 1 WHERE id = 'D1'")
+        with self.assertRaises(Blocked):
+            execute(self.rail, self.con, d, "", NOW)
+        self.con.execute("UPDATE debtors SET opt_out = 0, contact_phone = NULL WHERE id = 'D1'")
+        with self.assertRaises(RailError):
+            execute(self.rail, self.con, d, "", NOW)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 0)
+
+
 class LearningTests(unittest.TestCase):
     def setUp(self):
         self.con = db()
