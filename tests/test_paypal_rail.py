@@ -209,6 +209,11 @@ class LedgerTests(unittest.TestCase):
             book_payment(con, self.paid_invoice("PARTIALLY_PAID", "200.00"))
         self.assertEqual(earned(con), (48000, 1))
 
+    def test_paid_external_books_and_closes_like_marked_as_paid(self):
+        con = make_db()
+        self.assertEqual(book_payment(con, self.paid_invoice("PAID_EXTERNAL"))["delta_cents"], 48000)
+        self.assertEqual(con.execute("SELECT status FROM invoices WHERE id='INV-0101'").fetchone()[0], "paid")
+
     def test_pending_and_unknown_states_book_nothing(self):
         con = make_db()
         for st in ("PAYMENT_PENDING", "SENT", "UNPAID", "CANCELLED", None):
@@ -241,7 +246,7 @@ class WebhookTests(unittest.TestCase):
         self.con = make_db()
 
     def test_verified_event_books_from_a_fresh_get(self):
-        raw = json.dumps(self.event()).encode()
+        raw = json.dumps(self.event(), separators=(",", ":")).encode()   # not json.dumps' default: a re-serialized echo fails
         self.assertEqual(handle_webhook(self.rail, self.con, SIG, raw, "WEBHOOKID1")["delta_cents"], 48000)
         verify = next(c for c in self.fake.calls if c[1] == "/v1/notifications/verify-webhook-signature")
         sent = json.loads(verify[3])

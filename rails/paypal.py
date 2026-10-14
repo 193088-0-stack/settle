@@ -23,8 +23,8 @@ from rails.schema_check import validate
 SANDBOX = "https://api-m.sandbox.paypal.com"
 DISCLOSURE = ("asistente de ia", "ai assistant")                       # skills/settle-qa.md, check 3
 OPT_OUT = ("responde stop", "reply stop", "para no recibir más")         # skills/settle-qa.md, check 4
-BOOKABLE = {"PAID", "MARKED_AS_PAID", "PARTIALLY_PAID"}                # PAYMENT_PENDING is never booked
-SETTLED = {"PAID", "MARKED_AS_PAID"}
+BOOKABLE = {"PAID", "MARKED_AS_PAID", "PAID_EXTERNAL", "PARTIALLY_PAID"}  # PAYMENT_PENDING is never booked
+SETTLED = {"PAID", "MARKED_AS_PAID", "PAID_EXTERNAL"}
 _PAYPAL_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 _SIG_HEADERS = {"auth_algo": "paypal-auth-algo", "cert_url": "paypal-cert-url",
                 "transmission_id": "paypal-transmission-id", "transmission_sig": "paypal-transmission-sig",
