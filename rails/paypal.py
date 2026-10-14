@@ -1,0 +1,233 @@
+"""rails/paypal.py — PayPal Invoicing v2 rail for Settle (sandbox only).
+
+Replaces the Stripe pay link with a PayPal invoice: create draft -> send -> remind. Payment comes back as the
+INVOICING.INVOICE.PAID webhook; PayPal verifies its signature, the rail re-reads the invoice by GET (the event
+body is never trusted for amounts) and the ledger books only the paid amount PayPal reports, once.
+Contract: docs/PAYPAL-RAIL.md. Every request body is checked against PayPal's own OpenAPI spec (vendor/paypal/)
+before it leaves the process. Stdlib only. Credentials come from the caller and never appear in errors or repr.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+
+from rails.schema_check import validate
+
+SANDBOX = "https://api-m.sandbox.paypal.com"
+DISCLOSURE = ("asistente de ia", "ai assistant")                       # skills/settle-qa.md, check 3
+OPT_OUT = ("responde stop", "reply stop", "para no recibir más")         # skills/settle-qa.md, check 4
+BOOKABLE = {"PAID", "MARKED_AS_PAID", "PARTIALLY_PAID"}                # PAYMENT_PENDING is never booked
+SETTLED = {"PAID", "MARKED_AS_PAID"}
+_PAYPAL_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+_SIG_HEADERS = {"auth_algo": "paypal-auth-algo", "cert_url": "paypal-cert-url",
+                "transmission_id": "paypal-transmission-id", "transmission_sig": "paypal-transmission-sig",
+                "transmission_time": "paypal-transmission-time"}
+
+
+class Blocked(Exception):
+    """A guardrail stopped the action before any network call."""
+
+
+class RailError(Exception):
+    """PayPal answered something the rail will not act on."""
+
+
+def http_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def money(cents: int, currency: str = "USD") -> dict:
+    if cents < 0:
+        raise RailError("negative amount")
+    return {"currency_code": currency, "value": f"{cents // 100}.{cents % 100:02d}"}
+
+
+def to_cents(m, currency: str = "USD") -> int:
+    if not isinstance(m, dict) or m.get("currency_code") != currency:
+        raise RailError(f"currency mismatch: expected {currency}")
+    try:
+        d = Decimal(str(m["value"]))
+    except (InvalidOperation, KeyError):
+        raise RailError("bad money value") from None
+    if d < 0 or d != d.quantize(Decimal("0.01")):
+        raise RailError("money value must be >= 0 with at most 2 decimals")
+    return int(d * 100)
+
+
+def qa(debtor: dict, text: str) -> None:
+    """Gate before PayPal emails the debtor. Same checks as skills/settle-qa.md 1-4, case-insensitive."""
+    if debtor.get("opt_out"):
+        raise Blocked("debtor_opted_out")
+    if not debtor.get("consent"):
+        raise Blocked("debtor_consent_missing")
+    if not debtor.get("contact_email"):
+        raise Blocked("contact_email_missing")
+    low = (text or "").lower()
+    if not any(p in low for p in DISCLOSURE):
+        raise Blocked("disclosure_missing")
+    if not any(p in low for p in OPT_OUT):
+        raise Blocked("opt_out_text_missing")
+
+
+def build_invoice(invoice: dict, debtor: dict, note: str) -> dict:
+    """Draft invoice body. The original due date already passed, so the PayPal invoice is due on receipt;
+    Settle's invoice id travels in detail.reference and maps the payment back."""
+    return {
+        "detail": {"currency_code": "USD", "reference": invoice["id"], "note": note,
+                   "payment_term": {"term_type": "DUE_ON_RECEIPT"}},
+        "primary_recipients": [{"billing_info": {"business_name": debtor["name"],
+                                                 "email_address": debtor["contact_email"],
+                                                 "language": debtor.get("language") or "es-MX"}}],
+        "items": [{"name": f"Factura {invoice['id']}", "quantity": "1",
+                   "unit_amount": money(invoice["amount_cents"])}],
+    }
+
+
+class PayPalRail:
+    def __init__(self, client_id: str, client_secret: str, transport=http_transport, base_url: str = SANDBOX,
+                 clock=time.time):
+        if base_url != SANDBOX:
+            raise RailError("sandbox only: live PayPal is a decision for Enrique")
+        self._id, self._secret = client_id, client_secret
+        self._t, self._base, self._clock = transport, base_url, clock
+        self._tok, self._exp = None, 0.0
+
+    def __repr__(self) -> str:
+        return "PayPalRail(sandbox)"
+
+    def _token(self) -> str:
+        if self._tok and self._clock() < self._exp - 60:
+            return self._tok
+        basic = base64.b64encode(f"{self._id}:{self._secret}".encode()).decode()
+        st, raw = self._t("POST", self._base + "/v1/oauth2/token",
+                          {"Authorization": "Basic " + basic, "Content-Type": "application/x-www-form-urlencoded"},
+                          b"grant_type=client_credentials")
+        if st != 200:
+            raise RailError(f"oauth failed: HTTP {st}")
+        d = json.loads(raw)
+        self._tok, self._exp = d["access_token"], self._clock() + float(d.get("expires_in", 0))
+        return self._tok
+
+    def _call(self, method, path, body=None, schema=None, spec="invoicing_v2.json", ok=(200,), request=True,
+              open_paths=(), raw=None):
+        if schema is not None:
+            errs = validate(body, schema, spec, request=request, open_paths=open_paths)
+            if errs:
+                raise RailError(f"{schema} body violates PayPal's spec: {errs[:5]}")
+        headers = {"Authorization": "Bearer " + self._token(), "Content-Type": "application/json",
+                   "Prefer": "return=representation"}
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        st, out = self._t(method, self._base + path, headers, data)
+        if st not in ok:
+            raise RailError(f"{method} {path}: HTTP {st}")
+        return json.loads(out) if out else {}
+
+    @staticmethod
+    def _pid(paypal_id) -> str:
+        if not isinstance(paypal_id, str) or not _PAYPAL_ID.fullmatch(paypal_id):
+            raise RailError("bad PayPal invoice id")
+        return paypal_id
+
+    def create_draft(self, invoice: dict, debtor: dict, note: str) -> str:
+        qa(debtor, note)  # the draft note is printed on PayPal's email: gate it before it exists
+        out = self._call("POST", "/v2/invoicing/invoices", build_invoice(invoice, debtor, note), "invoice", ok=(201,))
+        return self._pid(out.get("id"))
+
+    def send(self, paypal_id: str, debtor: dict, note: str) -> dict:
+        qa(debtor, note)
+        return self._call("POST", f"/v2/invoicing/invoices/{self._pid(paypal_id)}/send",
+                          {"send_to_recipient": True, "note": note}, "notification", ok=(200, 202))
+
+    def remind(self, paypal_id: str, debtor: dict, note: str) -> None:
+        qa(debtor, note)
+        self._call("POST", f"/v2/invoicing/invoices/{self._pid(paypal_id)}/remind",
+                   {"send_to_recipient": True, "note": note}, "notification", ok=(204,))
+
+    def get(self, paypal_id: str) -> dict:
+        return self._call("GET", f"/v2/invoicing/invoices/{self._pid(paypal_id)}")
+
+    def verify_webhook(self, headers: dict, raw_body: bytes, webhook_id: str) -> bool:
+        """Ask PayPal to verify the signature. The event is echoed byte for byte (no re-serialization)."""
+        low = {k.lower(): v for k, v in headers.items()}
+        sig = {k: low.get(h, "") for k, h in _SIG_HEADERS.items()}
+        sig["webhook_id"] = webhook_id
+        if not all(sig.values()):
+            return False
+        event = json.loads(raw_body)
+        errs = validate({**sig, "webhook_event": event}, "verify_webhook_signature", "notifications_webhooks_v1.json",
+                        request=False, open_paths=("$.webhook_event",))
+        if any(e.startswith("$.webhook_id") for e in errs):
+            raise RailError("webhook_id violates PayPal's spec (configuration)")
+        if errs:
+            return False  # forged or malformed signature headers: reject without a network call
+        prefix = json.dumps(sig)[:-1] + ', "webhook_event": '
+        out = self._call("POST", "/v1/notifications/verify-webhook-signature",
+                         raw=prefix.encode() + raw_body + b"}")
+        return out.get("verification_status") == "SUCCESS"
+
+
+def book_payment(con: sqlite3.Connection, inv: dict, event_id: str | None = None) -> dict:
+    """Book in Settle's append-only ledger what PayPal reports as paid, minus what is already booked.
+    Idempotent by state: a duplicate or out-of-order webhook books 0."""
+    status = inv.get("status")
+    ref = (inv.get("detail") or {}).get("reference")
+    if status not in BOOKABLE:
+        return {"status": "not_booked", "paypal_status": status, "delta_cents": 0}
+    paid_amount = (inv.get("payments") or {}).get("paid_amount")
+    if paid_amount is None:
+        raise RailError(f"{status} without payments.paid_amount")
+    paid = to_cents(paid_amount)
+    if con.in_transaction:
+        raise RailError("caller has an open transaction")
+    concept = f"recovery_{ref}"
+    con.execute("BEGIN IMMEDIATE")  # serializes concurrent webhooks: read-then-insert cannot double-book
+    try:
+        row = con.execute("SELECT amount_cents, status FROM invoices WHERE id = ?", (ref,)).fetchone()
+        if row is None:
+            raise RailError("unknown invoice reference")
+        if paid > row[0]:
+            raise RailError("PayPal reports more than invoiced")
+        booked = con.execute("SELECT COALESCE(SUM(amount_cents), 0) FROM ledger WHERE kind = 'earn' AND concept = ?",
+                             (concept,)).fetchone()[0]
+        delta = paid - booked
+        if delta < 0:
+            raise RailError("PayPal reports less than already booked (refund?)")
+        if delta:
+            meta = {"rail": "paypal", "paypal_invoice_id": inv.get("id"), "paypal_status": status,
+                    "paypal_event_id": event_id, "invoice_id": ref}
+            con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents, metadata_json, is_seed)"
+                        " VALUES (?, 'earn', ?, ?, ?, 0)",
+                        (datetime.now(timezone.utc).isoformat(), concept, delta, json.dumps(meta)))
+        if status in SETTLED and row[1] != "paid":
+            con.execute("UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ?",
+                        (datetime.now(timezone.utc).isoformat(), ref))
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return {"status": "booked" if delta else "duplicate", "paypal_status": status, "delta_cents": delta}
+
+
+def handle_webhook(rail: PayPalRail, con: sqlite3.Connection, headers: dict, raw_body: bytes, webhook_id: str) -> dict:
+    event = json.loads(raw_body)
+    if event.get("event_type") != "INVOICING.INVOICE.PAID":
+        return {"status": "ignored"}
+    if not rail.verify_webhook(headers, raw_body, webhook_id):
+        return {"status": "rejected"}
+    res = event.get("resource") or {}
+    pid = (res.get("invoice") or {}).get("id") or res.get("id")  # resource shape unverified: accept both
+    if not pid:
+        raise RailError("no invoice id in the event resource")
+    return book_payment(con, rail.get(pid), event_id=event.get("id"))
