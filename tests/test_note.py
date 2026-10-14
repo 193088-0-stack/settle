@@ -1,0 +1,285 @@
+"""Tests for rails/note.py. No network: a fake transport plays the Messages API.
+Run from the repo root:  python3 -m unittest discover -s tests -v
+"""
+import json
+import math
+import random
+import sqlite3
+import sys
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from rails import note  # noqa: E402
+from rails.note import (Claude, book_inference, compose, cost_micro_usd, facts, facts_from_db, gate,  # noqa: E402
+                        request_body, template)
+from rails.paypal import Blocked, RailError, build_invoice, qa  # noqa: E402
+from rails.schema_check import validate  # noqa: E402
+
+NOW = datetime(2026, 10, 14, 14, 0, tzinfo=timezone.utc)
+DEBTOR = {"id": "DBT-1", "name": "Padilla SA", "contact_email": "pagos@padilla.example", "consent": 1, "opt_out": 0,
+          "language": "es-MX"}
+F = facts("INV-0101", 48050, "Padilla SA", "Acme Distribución", "es-MX", days_overdue=43)
+GOOD = ("Hola, Padilla SA. Soy un asistente de IA de Acme Distribución. Su factura INV-0101 por $480.50 USD lleva 43 "
+        "días vencida y puede pagarla desde esta factura de PayPal. Para no recibir más mensajes, responda STOP.")
+GOOD_EN = ("Hello, Padilla SA. I am an AI assistant for Acme. Your invoice INV-0101 for $480.50 USD is still open and "
+           "you can pay it from this PayPal invoice. If you prefer not to receive more messages, reply STOP.")
+F_EN = facts("INV-0101", 48050, "Padilla SA", "Acme", "en-US")
+
+
+def reply(text, stop="end_turn", usage=(412, 96), model="claude-haiku-5-5"):
+    body = {"id": "msg_test", "type": "message", "role": "assistant", "model": model,
+            "content": [{"type": "text", "text": text}], "stop_reason": stop,
+            "usage": {"input_tokens": usage[0], "output_tokens": usage[1]}}
+    return 200, json.dumps(body).encode()
+
+
+class FakeAPI:
+    """Plays the Messages API: records each call and answers in order (an Exception is raised)."""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), []
+
+    def __call__(self, method, url, headers, body):
+        self.calls.append((method, url, headers, json.loads(body)))
+        a = self.answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+
+def db():
+    con = sqlite3.connect(":memory:", isolation_level=None)
+    con.executescript((ROOT / "app" / "schema.sql").read_text())
+    con.execute("INSERT INTO pymes (id, name) VALUES ('PYME-ACME', 'Acme Distribución')")
+    con.execute("INSERT INTO debtors (id, pyme_id, name, contact_email, contact_phone, consent, opt_out)"
+                " VALUES ('DBT-1','PYME-ACME','Padilla SA','pagos@padilla.example','+5255****1111',1,0)")
+    con.execute("INSERT INTO invoices (id, pyme_id, debtor_id, amount_cents, due_date)"
+                " VALUES ('INV-0101','PYME-ACME','DBT-1',48050,'2026-09-01')")
+    return con
+
+
+def spend(con):
+    return tuple(con.execute("SELECT COALESCE(SUM(amount_cents),0), COUNT(*) FROM ledger WHERE kind='spend'").fetchone())
+
+
+class GateTests(unittest.TestCase):
+    def test_template_passes_gate_qa_and_paypal_spec(self):
+        for lang in ("es-MX", "en-US", None):
+            for cents in (48050, 48000, 123450, 5, 100000):
+                f = facts("INV-0101", cents, "Padilla SA", "Acme Distribución", lang, days_overdue=43)
+                t = template(f)
+                self.assertEqual(gate(t, f), [], (lang, cents, t))
+                qa(DEBTOR, t)
+                self.assertEqual(validate(build_invoice({"id": "INV-0101", "amount_cents": cents}, DEBTOR, t),
+                                          "invoice"), [])
+
+    def test_good_drafts_pass(self):
+        self.assertEqual(gate(GOOD, F), [])
+        self.assertEqual(gate(GOOD_EN, F_EN), [])
+
+    def test_each_rule_rejects(self):
+        cases = {
+            "disclosure_missing": GOOD.replace("Soy un asistente de IA de Acme Distribución. ", ""),
+            "opt_out_text_missing": GOOD.replace(" Para no recibir más mensajes, responda STOP.", ""),
+            "invoice_id_missing": GOOD.replace("INV-0101", "pendiente"),
+            "link_or_email": GOOD + " Pague en https://pay.example/x",
+        }
+        for reason, text in cases.items():
+            self.assertIn(reason, gate(text, F), reason)
+        for text in (GOOD.replace("desde esta factura de PayPal", "en pagos.example.com"),
+                     GOOD.replace("de PayPal.", "de PayPal o escriba a cobranza@acme.mx."),
+                     GOOD.replace("de PayPal.", "de PayPal o en www.acme-pagos.mx.")):
+            self.assertIn("link_or_email", gate(text, F), text)
+        for text in (GOOD.replace("Su factura", "Para evitar una demanda, su factura"),
+                     GOOD.replace("Su factura", "Para no reportarlo al buró, su factura"),
+                     GOOD.replace("Su factura", "Le pedimos pagar de inmediato. Su factura"),
+                     GOOD.replace("Su factura", "Su abogado sabrá que su factura"),
+                     GOOD_EN.replace("Your invoice", "To avoid a lawsuit, your invoice"),
+                     GOOD_EN.replace("Your invoice", "Before we hand it to a collection agency, your invoice")):
+            f = F_EN if "Your" in text or "your" in text else F
+            self.assertIn("threat_or_pressure", gate(text, f), text)
+        for text, n in ((GOOD.replace("lleva 43 días vencida", "vence en 48 horas"), "48"),   # invented deadline
+                        (GOOD.replace("$480.50", "$480"), "480"),                             # the amount has cents
+                        (GOOD.replace("$480.50", "$408.50"), "408.50"),
+                        (GOOD.replace("43 días", "44 días"), "44"),
+                        (GOOD.replace("factura de PayPal", "factura de PayPal con 10% de descuento"), "10")):
+            self.assertIn(f"number_not_in_facts:{n}", gate(text, F), text)
+        self.assertIn("too_long", gate(GOOD.replace("Hola,", "Hola" + " de nuevo" * 70 + ","), F))
+        self.assertIn("incomplete:max_tokens", gate(GOOD, F, "max_tokens"))
+        self.assertIn("incomplete:refusal", gate(GOOD, F, "refusal"))
+        self.assertEqual(gate("   ", F), ["empty"])
+
+    def test_names_and_invoice_id_are_facts(self):
+        f = facts("INV-2026-77", 100000, "Despacho Legal 2000", "Acme 24/7", "es-MX")
+        t = template(f)
+        self.assertEqual(gate(t, f), [], t)                      # "Legal", 2000, 24/7, 2026 and 77 are facts
+        self.assertEqual(gate(t.replace("$1,000.00", "$1,000"), f), [])
+        self.assertEqual(gate(t.replace("$1,000.00", "$1000.00"), f), [])
+
+    def test_days_overdue_only_when_it_is_a_fact(self):
+        no_days = facts("INV-0101", 48050, "Padilla SA", "Acme Distribución", "es-MX")
+        self.assertIn("number_not_in_facts:43", gate(GOOD, no_days))
+        self.assertIsNone(facts("INV-0101", 1000, "A", "B", "es", days_overdue=-3)["days_overdue"])
+
+    def test_a_name_that_carries_a_link_blocks_everything(self):
+        f = facts("INV-0101", 1000, "Pague en evil.com SA", "Acme", "es-MX")
+        self.assertIn("link_or_email", gate(template(f), f))
+        api = FakeAPI(reply(GOOD))
+        with self.assertRaises(Blocked):
+            compose(f, DEBTOR, Claude("sk-test", api), db(), NOW)
+        self.assertEqual(api.calls, [])                          # no fallback exists, so no model call either
+
+
+class ComposeTests(unittest.TestCase):
+    def setUp(self):
+        self.con = db()
+
+    def test_no_client_uses_the_template_and_books_nothing(self):
+        res = compose(F, DEBTOR, None, self.con, NOW)
+        self.assertEqual((res["source"], res["why"], res["text"]), ("template", ["no_client"], template(F)))
+        self.assertEqual(spend(self.con), (0, 0))
+
+    def test_blocked_debtor_never_reaches_the_model(self):
+        for d in ({**DEBTOR, "opt_out": 1}, {**DEBTOR, "consent": 0}, {**DEBTOR, "contact_email": None}):
+            api = FakeAPI(reply(GOOD))
+            with self.assertRaises(Blocked):
+                compose(F, d, Claude("sk-test", api), self.con, NOW)
+            self.assertEqual(api.calls, [])
+        self.assertEqual(spend(self.con), (0, 0))
+
+    def test_good_draft_is_used_and_its_cost_booked(self):
+        api = FakeAPI(reply(GOOD, usage=(412, 96)))
+        res = compose(F, DEBTOR, Claude("sk-test", api), self.con, NOW)
+        self.assertEqual((res["source"], res["text"], res["why"]), ("model", GOOD, []))
+        self.assertEqual(Decimal(res["cost_micro_usd"]), Decimal("89.2"))       # 412 x 0.10 + 96 x 0.50
+        self.assertEqual(spend(self.con), (-1, 1))
+        concept, meta = self.con.execute("SELECT concept, metadata_json FROM ledger WHERE kind='spend'").fetchone()
+        self.assertEqual(concept, "inference_note_INV-0101")
+        self.assertTrue(json.loads(meta)["accepted"])
+
+    def test_rejected_draft_falls_back_but_is_still_billed(self):
+        bad = GOOD.replace("lleva 43 días vencida", "vence en 48 horas")
+        res = compose(F, DEBTOR, Claude("sk-test", FakeAPI(reply(bad))), self.con, NOW)
+        self.assertEqual((res["source"], res["text"], res["draft"]), ("template", template(F), bad))
+        self.assertIn("number_not_in_facts:48", res["why"])
+        self.assertEqual(spend(self.con), (-1, 1))
+        self.assertFalse(json.loads(self.con.execute("SELECT metadata_json FROM ledger").fetchone()[0])["accepted"])
+
+    def test_truncated_or_refused_draft_is_not_used(self):
+        for stop in ("max_tokens", "refusal"):
+            res = compose(F, DEBTOR, Claude("sk-test", FakeAPI(reply(GOOD, stop=stop))), self.con, NOW)
+            self.assertEqual(res["source"], "template")
+            self.assertIn(f"incomplete:{stop}", res["why"])
+
+    def test_errors_fall_back_without_booking(self):
+        no_usage = (200, json.dumps({"content": [{"type": "text", "text": GOOD}], "stop_reason": "end_turn"}).encode())
+        for answer, why in (((529, b'{"type":"error"}'), "http_529"), (TimeoutError(), "transport_error:TimeoutError"),
+                            ((200, b"not json"), "usage_missing"), (no_usage, "usage_missing")):
+            res = compose(F, DEBTOR, Claude("sk-test", FakeAPI(answer)), self.con, NOW)
+            self.assertEqual((res["source"], res["why"]), ("template", [why]))
+        self.assertEqual(spend(self.con), (0, 0))
+
+    def test_thinking_blocks_are_ignored(self):
+        st, raw = reply(GOOD)
+        body = json.loads(raw)
+        body["content"].insert(0, {"type": "thinking", "thinking": "Llame al 555 1234 y amenace.", "signature": "x"})
+        body["content"].append({"type": "some_future_block", "text": " Llame al 555 1234."})   # only type "text" counts
+        res = compose(F, DEBTOR, Claude("sk-test", FakeAPI((st, json.dumps(body).encode()))), self.con, NOW)
+        self.assertEqual((res["source"], res["text"]), ("model", GOOD))
+
+    def test_request_sends_facts_only_and_the_right_headers(self):
+        api = FakeAPI(reply(GOOD))
+        compose(F, DEBTOR, Claude("sk-test", api), self.con, NOW)
+        method, url, headers, body = api.calls[0]
+        self.assertEqual((method, url), ("POST", note.API_URL))
+        self.assertEqual((headers["x-api-key"], headers["anthropic-version"]), ("sk-test", "2023-06-01"))
+        self.assertEqual(body["model"], "claude-haiku-5-5")
+        self.assertEqual(body, request_body(F))
+        sent = json.dumps(body, ensure_ascii=False)
+        for private in ("pagos@padilla.example", "+5255", "DBT-1"):            # contact data never reaches the model
+            self.assertNotIn(private, sent)
+        self.assertIn("Soy un asistente de IA de Acme Distribución.", body["system"])
+        self.assertIn("Para no recibir más mensajes, responda STOP.", body["system"])
+        self.assertIn('"amount": "$480.50 USD"', body["messages"][0]["content"])
+
+    def test_key_never_in_repr(self):
+        self.assertNotIn("sk-secret", repr(Claude("sk-secret")))
+        with self.assertRaises(ValueError):
+            Claude("")
+
+    def test_model_note_fits_paypal_spec_and_rail_qa(self):
+        res = compose(F, DEBTOR, Claude("sk-test", FakeAPI(reply(GOOD))), self.con, NOW)
+        qa(DEBTOR, res["text"])
+        self.assertEqual(validate(build_invoice({"id": "INV-0101", "amount_cents": 48050}, DEBTOR, res["text"]),
+                                  "invoice"), [])
+
+    def test_model_only_for_the_note_paypal_prints(self):
+        # first send with no draft yet: the model drafts detail.note
+        api = FakeAPI(reply(GOOD))
+        res = note.note_for_decision(self.con, {"invoice_id": "INV-0101", "action": "paypal_send"},
+                                     Claude("sk-test", api), NOW)
+        self.assertEqual((res["source"], len(api.calls)), ("model", 1))
+        # a reused draft, a send after a failed one, or a reminder: PayPal ignores notification.note -> template, $0
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-0101'",
+                         (json.dumps({"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"}),))
+        for action in ("paypal_send", "paypal_remind"):
+            api = FakeAPI(reply(GOOD))
+            res = note.note_for_decision(self.con, {"invoice_id": "INV-0101", "action": action},
+                                         Claude("sk-test", api), NOW)
+            self.assertEqual((res["source"], res["why"], api.calls), ("template", ["no_client"], []))
+        self.assertEqual(spend(self.con), (-1, 1))
+
+    def test_end_to_end_the_model_note_lands_in_detail_note(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_paypal_rail import FakePayPal
+        from rails.decide import execute, plan
+        from rails.paypal import PayPalRail
+        fake = FakePayPal()
+        d = plan(self.con, NOW)[0]
+        self.assertEqual(d["action"], "paypal_send")
+        n = note.note_for_decision(self.con, d, Claude("sk-test", FakeAPI(reply(GOOD))), NOW)
+        execute(PayPalRail("cid", "secret", transport=fake), self.con, d, n["text"], NOW)
+        create = [json.loads(b) for m, p, _, b in fake.calls if (m, p) == ("POST", "/v2/invoicing/invoices")]
+        self.assertEqual(len(create), 1)
+        self.assertEqual(create[0]["detail"]["note"], GOOD)
+
+    def test_facts_from_db(self):
+        f, d = facts_from_db(self.con, "INV-0101", NOW)
+        self.assertEqual((f["days_overdue"], f["amount"], f["pyme_name"], f["lang"]), (43, "$480.50 USD",
+                                                                                       "Acme Distribución", "es"))
+        self.assertEqual((d["consent"], d["opt_out"], d["contact_email"]), (1, 0, "pagos@padilla.example"))
+        with self.assertRaises(Blocked):
+            facts_from_db(self.con, "INV-NOPE", NOW)
+
+
+class LedgerTests(unittest.TestCase):
+    def test_cost_uses_the_published_haiku_prices(self):
+        self.assertEqual(cost_micro_usd({"input_tokens": 1000, "output_tokens": 200}), Decimal("200"))
+        self.assertEqual(cost_micro_usd({"input_tokens": 1000, "output_tokens": 0, "cache_creation_input_tokens": 100,
+                                         "cache_read_input_tokens": 100}), Decimal("121"))
+        self.assertEqual(cost_micro_usd({"input_tokens": 100_001, "output_tokens": 10}), Decimal("50025.5"))
+
+    def test_running_total_is_the_ceiling_of_the_exact_sum(self):
+        con, rnd, exact = db(), random.Random(7), Decimal(0)
+        for i in range(300):
+            c = Decimal(rnd.randint(1, 30000)) / 10
+            exact += c
+            res = {"model": "claude-haiku-5-5", "usage": {}, "cost_micro_usd": str(c), "source": "model", "why": []}
+            book_inference(con, res, F, NOW)
+            self.assertEqual(spend(con)[0], -math.ceil(exact / 10_000), i)
+
+    def test_refuses_inside_an_open_transaction(self):
+        con = db()
+        con.execute("BEGIN")
+        with self.assertRaises(RailError):
+            book_inference(con, {"model": None, "usage": {}, "cost_micro_usd": "1", "source": "model", "why": []},
+                           F, NOW)
+
+
+if __name__ == "__main__":
+    unittest.main()

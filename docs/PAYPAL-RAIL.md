@@ -40,3 +40,28 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
   · `--execute` (sandbox only; needs `PAYPAL_CLIENT_ID` / `PAYPAL_CLIENT_SECRET`; refuses with demo data).
 - **Not verified yet:** whether the sandbox reports fees; PayPal's own fee rounding; the sms/voz costs are the June
   figures of `scripts/settle-decide.py`.
+
+## The AI part: the invoice note (`rails/note.py`)
+
+- **Where text reaches the debtor.** PayPal's spec (vendor/paypal/invoicing_v2.json): `detail.note` is "A note to the
+  invoice recipient. Also appears on the invoice notification email."; the `note` of /send and /remind is not:
+  "User-provided values for this field will not be honored and the note will always be defaulted to a system-defined
+  value." So the model drafts one text per invoice, `detail.note`, when the draft is created. A reused draft, a send
+  or a reminder get the template and no model call (`note_for_decision`).
+- **Model:** `claude-haiku-5-5` over the Messages API (`anthropic-version: 2023-06-01`), stdlib HTTP. Ids, version and
+  prices read on platform.claude.com on 2026-10-14 (models overview, versioning, pricing). It receives only the
+  debtor's name, the invoice id, the amount and the days overdue, never the email or phone.
+- **Gate (deterministic):** complete (`stop_reason` end_turn), at most 600 characters, the AI disclosure and opt-out
+  text of `skills/settle-qa.md`, the invoice id, no link, email or phone, no threat or pressure word, and every number
+  is a fact (amount, invoice id, days overdue; names are facts too). A rejected draft, an HTTP error, a timeout or no
+  key send the fixed template, which passes the same gate; if even the template fails, nothing is sent. Opt-out or
+  missing consent block before any model call. Then `rails.paypal.qa` runs again and the body is validated against
+  PayPal's spec.
+- **The agent pays for its words:** every billed call (HTTP 200 with usage), accepted or rejected, is a `spend` row
+  in the ledger; the running total of note inference is exactly `-ceil(micro-dollars / 10,000)` cents, checked on
+  300 random calls. Haiku 5.5: $0.10 / MTok in and $0.50 / MTok out up to 100,000 prompt tokens.
+- **CLI:** `scripts/paypal-plan.py --execute` uses Claude when `ANTHROPIC_API_KEY` is set (environment or
+  `/etc/omen/agentes/anthropic.env`); without it, the template. Tests: `tests/test_note.py` (a fake transport plays
+  the Messages API; no network).
+- **Not verified yet:** a live call (no key on the box yet); how often Haiku's drafts pass the gate; how PayPal
+  renders `detail.note` in the email.

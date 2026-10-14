@@ -7,7 +7,9 @@
         # sandbox only; needs PAYPAL_CLIENT_ID / PAYPAL_CLIENT_SECRET in the environment or in
         # /etc/omen/agentes/paypal-sandbox.env. Without them it refuses before any call.
 
-The numbers come from rails/decide.py (deterministic). A model may phrase the note; it never picks a number.
+The numbers come from rails/decide.py (deterministic). The note PayPal prints on a new invoice is drafted by
+Claude Haiku (rails/note.py) when ANTHROPIC_API_KEY is in the environment or in /etc/omen/agentes/anthropic.env,
+and only if it passes the deterministic gate; otherwise a fixed template goes. The model never picks a number.
 """
 from __future__ import annotations
 
@@ -24,10 +26,10 @@ sys.path.insert(0, str(ROOT))
 
 from rails.decide import execute, plan, record  # noqa: E402
 from rails.paypal import Blocked, PayPalRail, RailError  # noqa: E402
+from rails.note import Claude, note_for_decision  # noqa: E402
 
 ENV_FILE = Path("/etc/omen/agentes/paypal-sandbox.env")
-NOTE = ("Hola, soy un asistente de IA de {pyme}. Su factura {inv} sigue abierta y puede pagarla en este enlace de "
-        "PayPal. Si prefiere no recibir más mensajes, responde STOP.")
+ANTHROPIC_ENV = Path("/etc/omen/agentes/anthropic.env")
 
 
 def demo_db(now: datetime) -> sqlite3.Connection:
@@ -82,6 +84,17 @@ def show(decisions: list[dict], budget: int, demo: bool) -> None:
     print(f"\nexpected loss avoided this run: {usd(avoided)}")
 
 
+def env_file(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    return {k.strip(): v.strip() for k, v in (line.split("=", 1) for line in path.read_text().splitlines()
+                                              if "=" in line and not line.lstrip().startswith("#"))}
+
+
+def anthropic_key() -> str | None:
+    return os.environ.get("ANTHROPIC_API_KEY") or env_file(ANTHROPIC_ENV).get("ANTHROPIC_API_KEY") or None
+
+
 def credentials() -> tuple[str, str] | None:
     cid, sec = os.environ.get("PAYPAL_CLIENT_ID"), os.environ.get("PAYPAL_CLIENT_SECRET")
     if not (cid and sec) and ENV_FILE.is_file():
@@ -116,11 +129,17 @@ def main() -> int:
         print(f"refused: no sandbox credentials (env or {ENV_FILE}); nothing was sent", file=sys.stderr)
         return 2
     rail = PayPalRail(*creds)
+    key = anthropic_key()
+    claude = Claude(key) if key else None
+    print(f"note: {'Claude Haiku behind the gate' if claude else 'fixed template (no ANTHROPIC_API_KEY)'}")
     record(con, decisions, now)
-    pyme = con.execute("SELECT name FROM pymes LIMIT 1").fetchone()[0]
     for d in decisions:
         try:
-            print(d["invoice_id"], execute(rail, con, d, NOTE.format(pyme=pyme, inv=d["invoice_id"]), now))
+            n = note_for_decision(con, d, claude, now) if d["action"] in ("paypal_send", "paypal_remind") else None
+            out = execute(rail, con, d, n["text"] if n else "", now)
+            if n:
+                out["note"] = {"source": n["source"], "why": n["why"]}
+            print(d["invoice_id"], out)
         except (Blocked, RailError) as e:
             print(d["invoice_id"], {"status": "stopped", "why": str(e)})
     return 0
