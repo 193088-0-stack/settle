@@ -159,6 +159,14 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None),
     return {'status': 'ok'}
 
 
+# === PayPal webhook (sandbox; app/paypal_webhook.py -> rails/paypal.py) ===
+from paypal_webhook import make_router as paypal_router  # noqa: E402
+
+app.include_router(paypal_router(lambda: DB_PATH, broadcast,
+                                 lambda: {'running_pnl_usd': running_pnl_cents() / 100,
+                                          'cost_per_recovery_7d': cost_per_recovery_7d()}))
+
+
 # === SSE dashboard stream ===
 @app.get('/sse/dashboard')
 async def sse():

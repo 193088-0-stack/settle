@@ -24,6 +24,29 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
   ported (out of scope until Enrique decides the fee model on PayPal).
 - **Tests:** `python3 -m unittest discover -s tests -v` (no network; a fake transport plays the sandbox).
 
+## Getting the payment back: webhook route and sync by GET
+
+- **Webhook route:** `POST /paypal/webhook` in the sidecar (`app/paypal_webhook.py`, mounted by `app/sidecar.py`). It
+  only moves bytes to `handle_webhook`; PayPal's verification and the GET run in a worker thread, not on the event
+  loop. A booked payment is pushed to the dashboard as an `earn` event (`rail: paypal`, commission 0: the fee model on
+  PayPal is still Enrique's decision). Answers: 200 for booked, duplicate, not booked and ignored events; 400 for a
+  body that is not a JSON object or a signature PayPal does not verify; 503 when PayPal is not configured; 502 when
+  the verification, the GET or the booking could not be completed. PayPal (developer.paypal.com/api/rest/webhooks,
+  read 2026-10-14 09:36): "Any non-2xx status code will cause PayPal to reattempt delivery up to 25 times over the
+  course of 3 days or until it receives a 2xx success code." `book_payment` is one transaction, so a retry never finds
+  anything half-booked, and a replay books 0.
+  Configuration: `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` and `PAYPAL_WEBHOOK_ID` (environment or
+  `/etc/omen/agentes/paypal-sandbox.env`; `rails/env.py`). The webhook id exists only once a public HTTPS URL is
+  registered with PayPal.
+- **Without a public URL:** `python3 scripts/paypal-sync.py --db app/settle.db` GETs every open Settle invoice already
+  sent on PayPal and books it through the same `book_payment` (`rails/paypal.sync_paid`), so running it after a
+  webhook books 0. The PayPal invoice must point back to the same Settle invoice (same PayPal id and
+  `detail.reference`) or nothing is booked; one failing invoice does not stop the others. Then `resolve_attempts`
+  labels the PayPal touches, which is what P_pay learns from. Refuses before any call without credentials (exit 2).
+- **Tests:** `tests/test_paypal_sync.py` (stdlib) and `tests/test_paypal_webhook_route.py` (needs `fastapi` and
+  `httpx`; skipped with the reason when they are missing; the sidecar wiring test also needs `stripe`).
+- **Not verified yet:** neither the route nor the sync has run against a sandbox account (no credentials yet).
+
 ## Decision layer (`rails/decide.py`)
 
 - **Formula:** `EV(a) = P_pay(debtor, channel(a)) x (due - PayPal fee) - cost(a)`. `due` = invoice minus what the

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
@@ -27,9 +26,7 @@ sys.path.insert(0, str(ROOT))
 from rails.decide import execute, plan, record  # noqa: E402
 from rails.paypal import Blocked, PayPalRail, RailError  # noqa: E402
 from rails.note import Claude, note_for_decision  # noqa: E402
-
-ENV_FILE = Path("/etc/omen/agentes/paypal-sandbox.env")
-ANTHROPIC_ENV = Path("/etc/omen/agentes/anthropic.env")
+from rails.env import PAYPAL_ENV as ENV_FILE, anthropic_key, paypal_credentials as credentials  # noqa: E402
 
 
 def demo_db(now: datetime) -> sqlite3.Connection:
@@ -82,25 +79,6 @@ def show(decisions: list[dict], budget: int, demo: bool) -> None:
             print(f"    refused {r['action']}: expected loss {usd(r['expected_loss_cents'])} not taken")
         print(f"    >>> {d['action'].upper()}: {d['reason']}")
     print(f"\nexpected loss avoided this run: {usd(avoided)}")
-
-
-def env_file(path: Path) -> dict:
-    if not path.is_file():
-        return {}
-    return {k.strip(): v.strip() for k, v in (line.split("=", 1) for line in path.read_text().splitlines()
-                                              if "=" in line and not line.lstrip().startswith("#"))}
-
-
-def anthropic_key() -> str | None:
-    return os.environ.get("ANTHROPIC_API_KEY") or env_file(ANTHROPIC_ENV).get("ANTHROPIC_API_KEY") or None
-
-
-def credentials() -> tuple[str, str] | None:
-    cid, sec = os.environ.get("PAYPAL_CLIENT_ID"), os.environ.get("PAYPAL_CLIENT_SECRET")
-    if not (cid and sec) and ENV_FILE.is_file():
-        vals = dict(line.split("=", 1) for line in ENV_FILE.read_text().splitlines() if "=" in line and not line.startswith("#"))
-        cid, sec = vals.get("PAYPAL_CLIENT_ID", "").strip(), vals.get("PAYPAL_CLIENT_SECRET", "").strip()
-    return (cid, sec) if cid and sec else None
 
 
 def main() -> int:

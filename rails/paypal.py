@@ -184,7 +184,7 @@ def book_payment(con: sqlite3.Connection, inv: dict, event_id: str | None = None
     status = inv.get("status")
     ref = (inv.get("detail") or {}).get("reference")
     if status not in BOOKABLE:
-        return {"status": "not_booked", "paypal_status": status, "delta_cents": 0}
+        return {"status": "not_booked", "paypal_status": status, "delta_cents": 0, "invoice_id": ref}
     paid_amount = (inv.get("payments") or {}).get("paid_amount")
     if paid_amount is None:
         raise RailError(f"{status} without payments.paid_amount")
@@ -217,7 +217,8 @@ def book_payment(con: sqlite3.Connection, inv: dict, event_id: str | None = None
     except Exception:
         con.execute("ROLLBACK")
         raise
-    return {"status": "booked" if delta else "duplicate", "paypal_status": status, "delta_cents": delta}
+    return {"status": "booked" if delta else "duplicate", "paypal_status": status, "delta_cents": delta,
+            "invoice_id": ref}
 
 
 def handle_webhook(rail: PayPalRail, con: sqlite3.Connection, headers: dict, raw_body: bytes, webhook_id: str) -> dict:
@@ -231,3 +232,30 @@ def handle_webhook(rail: PayPalRail, con: sqlite3.Connection, headers: dict, raw
     if not pid:
         raise RailError("no invoice id in the event resource")
     return book_payment(con, rail.get(pid), event_id=event.get("id"))
+
+
+def sync_paid(rail: PayPalRail, con: sqlite3.Connection) -> list[dict]:
+    """Reconcile by GET, for when no webhook can reach Settle (no public URL) or one was missed. For every open
+    invoice already sent on PayPal, read the PayPal invoice and book what it reports as paid through book_payment,
+    so a payment the webhook already booked books 0. The PayPal invoice must point back to the same Settle invoice
+    (same PayPal id, detail.reference = Settle id); otherwise nothing is booked. One failing invoice does not stop
+    the others: its error is reported in the result."""
+    out = []
+    for ref, raw in con.execute("SELECT id, metadata_json FROM invoices WHERE status = 'open' ORDER BY id").fetchall():
+        try:
+            meta = json.loads(raw or "{}")
+        except ValueError:
+            meta = {}
+        meta = meta if isinstance(meta, dict) else {}
+        pid = meta.get("paypal_invoice_id")
+        if not (pid and meta.get("paypal_sent")):
+            continue
+        try:
+            inv = rail.get(pid)
+            if inv.get("id") != pid or (inv.get("detail") or {}).get("reference") != ref:
+                raise RailError("PayPal invoice does not point back to this Settle invoice")
+            res = book_payment(con, inv)
+        except RailError as e:
+            res = {"status": "error", "why": str(e), "delta_cents": 0}
+        out.append({**res, "invoice_id": ref, "paypal_invoice_id": pid})
+    return out
