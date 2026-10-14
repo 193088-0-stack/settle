@@ -1,0 +1,347 @@
+"""Tests for rails/decide.py. No network: the fake transport of test_paypal_rail plays the sandbox.
+Run from the repo root:  python3 -m unittest discover -s tests -v
+"""
+import json
+import sqlite3
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from rails import decide  # noqa: E402
+from rails.decide import execute, p_pay, paypal_fee_cents, plan, record, resolve_attempts  # noqa: E402
+from rails.paypal import Blocked, PayPalRail, RailError, book_payment  # noqa: E402
+from test_paypal_rail import NOTE, FakePayPal  # noqa: E402
+
+NOW = datetime(2026, 10, 14, 14, 0, tzinfo=timezone.utc)
+OLD = "2026-08-01T12:00:00+00:00"
+
+
+def db():
+    con = sqlite3.connect(":memory:", isolation_level=None)
+    con.executescript((ROOT / "app" / "schema.sql").read_text())
+    con.execute("INSERT INTO pymes (id, name) VALUES ('PYME-ACME', 'Acme')")
+    return con
+
+
+def debtor(con, did, consent=1, opt_out=0, email="pagos@deudor.example", phone="+5255****0000"):
+    con.execute("INSERT INTO debtors (id, pyme_id, name, contact_email, contact_phone, consent, opt_out)"
+                " VALUES (?, 'PYME-ACME', ?, ?, ?, ?, ?)", (did, f"Deudor {did}", email, phone, consent, opt_out))
+
+
+def invoice(con, iid, did, cents, sent=False):
+    meta = {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True} if sent else {}
+    con.execute("INSERT INTO invoices (id, pyme_id, debtor_id, amount_cents, due_date, metadata_json)"
+                " VALUES (?, 'PYME-ACME', ?, ?, '2026-09-01', ?)", (iid, did, cents, json.dumps(meta)))
+
+
+def history(con, did, channel, n, paid):
+    for i in range(n):
+        con.execute("INSERT INTO attempts (ts, debtor_id, channel, outcome, cost_cents) VALUES (?, ?, ?, ?, 0)",
+                    (OLD, did, channel, "paid" if i < paid else "no_answer"))
+
+
+def by_id(decisions):
+    return {d["invoice_id"]: d for d in decisions}
+
+
+def opt(d, action):
+    return next(o for o in d["options"] if o["action"] == action)
+
+
+class FeeTests(unittest.TestCase):
+    def test_fee_matches_paypal_published_invoicing_table(self):
+        self.assertEqual(paypal_fee_cents(48000), 1675 + 49)                       # 3.49% + 0.49 USD
+        self.assertEqual(paypal_fee_cents(48000, "card"), 1435 + 49)               # 2.99% + 0.49 USD
+        self.assertEqual(paypal_fee_cents(48000, "pay_later"), 2395 + 49)          # 4.99% + 0.49 USD
+        self.assertEqual(paypal_fee_cents(48000, "ach"), 480)                      # 1%, no fixed fee
+        self.assertEqual(paypal_fee_cents(200000, "ach"), 1000)                    # capped at $10.00
+        self.assertEqual(paypal_fee_cents(48000, international=True), 1675 + 720 + 49)   # +1.50%
+        self.assertEqual(paypal_fee_cents(0), 0)
+
+
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        self.con = db()
+
+    def test_first_touch_is_the_paypal_invoice_even_without_data(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000)
+        d = plan(self.con, NOW)[0]
+        self.assertEqual(d["action"], "paypal_send")
+        self.assertEqual([o["action"] for o in d["options"]], ["paypal_send"])
+
+    def test_no_data_no_spend(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        history(self.con, "D1", "voz", 4, 4)                                         # 4 < MIN_N resolved attempts
+        d = plan(self.con, NOW, budget_cents=10_000)[0]
+        self.assertEqual(d["action"], "paypal_remind")
+        self.assertEqual(opt(d, "voz")["why"], "no_data(n=4<5)")
+        self.assertEqual(opt(d, "sms")["why"], "no_data(n=0<5)")
+
+    def test_readme_case_a_voice_call_on_a_40_dollar_invoice_is_refused(self):
+        debtor(self.con, "SOL")
+        invoice(self.con, "INV-0125", "SOL", 4000, sent=True)
+        history(self.con, "SOL", "voz", 50, 1)
+        history(self.con, "SOL", "sms", 50, 1)
+        history(self.con, "SOL", "email", 50, 2)
+        d = plan(self.con, NOW, budget_cents=10_000)[0]
+        self.assertEqual(d["fee_cents"], 140 + 49)
+        self.assertEqual(opt(d, "voz")["ev_cents"], -43.78)                         # 0.02 x 38.11 - 1.20
+        self.assertEqual(d["refused"], [{"action": "voz", "expected_loss_cents": 43.78}])
+        self.assertEqual(opt(d, "sms")["why"], "free_touch_better")                  # 68.22 < 152.44
+        self.assertEqual((d["action"], d["ev_cents"]), ("paypal_remind", 152.44))
+
+    def test_a_paid_touch_needs_budget(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        history(self.con, "D1", "voz", 20, 5)
+        history(self.con, "D1", "email", 20, 1)
+        self.assertEqual(plan(self.con, NOW, budget_cents=0)[0]["action"], "paypal_remind")
+        self.assertEqual(opt(plan(self.con, NOW, budget_cents=0)[0], "voz")["why"], "over_budget")
+        d = plan(self.con, NOW, budget_cents=120)[0]
+        self.assertEqual((d["action"], d["ev_cents"]), ("voz", 11449.0))           # 0.25 x 462.76 - 1.20
+
+    def test_budget_goes_to_the_larger_gain_per_cent(self):
+        for did, iid, cents in (("D1", "INV-1", 48000), ("D2", "INV-2", 12000)):
+            debtor(self.con, did)
+            invoice(self.con, iid, did, cents, sent=True)
+            history(self.con, did, "voz", 20, 5)
+            history(self.con, did, "email", 20, 1)
+        ds = by_id(plan(self.con, NOW, budget_cents=120))
+        self.assertEqual(ds["INV-1"]["action"], "voz")
+        self.assertEqual(ds["INV-2"]["action"], "paypal_remind")
+        self.assertEqual(opt(ds["INV-2"], "voz")["why"], "over_budget")
+
+    def test_with_enough_budget_the_higher_ev_wins_not_the_better_ratio(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        history(self.con, "D1", "voz", 20, 5)                                         # EV 114.49 for $1.20
+        history(self.con, "D1", "sms", 20, 2)                                         # EV 46.20 for $0.08
+        history(self.con, "D1", "email", 20, 1)                                       # EV 23.14 for free
+        d = plan(self.con, NOW, budget_cents=100)[0]
+        self.assertEqual((d["action"], opt(d, "voz")["why"]), ("sms", "over_budget"))
+        d = plan(self.con, NOW, budget_cents=200)[0]
+        self.assertEqual((d["action"], d["ev_cents"], opt(d, "sms")["why"]), ("voz", 11449.0, "lower_ev"))
+
+    def test_guardrails_block_before_any_option_is_priced(self):
+        debtor(self.con, "OUT", opt_out=1)
+        debtor(self.con, "NOC", consent=0)
+        debtor(self.con, "NOM", email=None)
+        for did in ("OUT", "NOC", "NOM"):
+            invoice(self.con, f"INV-{did}", did, 48000, sent=True)
+        ds = by_id(plan(self.con, NOW, budget_cents=10_000))
+        self.assertEqual(ds["INV-OUT"]["reason"], "debtor_opted_out")
+        self.assertEqual(ds["INV-NOC"]["reason"], "debtor_consent_missing")
+        self.assertEqual(ds["INV-NOM"]["reason"], "contact_email_missing")
+        self.assertTrue(all(d["action"] == "blocked" and d["options"] == [] for d in ds.values()))
+
+    def test_an_invoice_smaller_than_paypal_fee_is_skipped(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 50)                                         # fee 2 + 49 = 51 cents
+        self.assertEqual((plan(self.con, NOW)[0]["action"], plan(self.con, NOW)[0]["reason"]),
+                         ("skip", "paypal_fee_exceeds_due"))
+
+    def test_cadence_waits_then_acts(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        self.con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel) VALUES (?, 'INV-1', 'D1', 'email')",
+                         ((NOW - timedelta(days=3)).isoformat(),))
+        self.assertEqual(plan(self.con, NOW)[0]["action"], "wait")
+        self.assertEqual(plan(self.con, NOW + timedelta(days=5))[0]["action"], "paypal_remind")
+
+    def test_a_partial_payment_lowers_what_is_due(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        book_payment(self.con, {"id": "INV2-X", "status": "PARTIALLY_PAID", "detail": {"reference": "INV-1"},
+                                "payments": {"paid_amount": {"currency_code": "USD", "value": "200.00"}}})
+        d = plan(self.con, NOW)[0]
+        self.assertEqual((d["due_cents"], d["fee_cents"]), (28000, paypal_fee_cents(28000)))
+
+    def test_plan_is_a_pure_read(self):
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000)
+        before = self.con.total_changes
+        plan(self.con, NOW, budget_cents=500)
+        self.assertEqual(self.con.total_changes, before)
+
+    def test_no_phone_means_no_sms_or_call(self):
+        debtor(self.con, "D1", phone=None)
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        history(self.con, "D1", "voz", 20, 10)
+        d = plan(self.con, NOW, budget_cents=10_000)[0]
+        self.assertEqual((opt(d, "voz")["why"], opt(d, "sms")["why"], d["action"]),
+                         ("no_phone", "no_phone", "paypal_remind"))
+
+
+class AllocationTests(unittest.TestCase):
+    """The budget allocation must equal a brute-force search over every combination (it claims to be exact)."""
+
+    def test_matches_brute_force_on_random_instances(self):
+        import itertools
+        import random
+        rnd = random.Random(20261014)
+        for _ in range(300):
+            pending = []
+            for i in range(rnd.randint(1, 4)):
+                opts = [{"action": "paypal_remind", "cost_cents": 0, "eligible": rnd.random() < 0.8,
+                         "ev_cents": rnd.choice([None, round(rnd.uniform(0, 300), 2)]), "why": None}]
+                for a, c in (("sms", 8), ("voz", 120)):
+                    opts.append({"action": a, "cost_cents": c, "eligible": rnd.random() < 0.8,
+                                 "ev_cents": round(rnd.uniform(-50, 400), 2), "why": None})
+                pending.append({"invoice_id": f"I{i}", "options": opts, "action": None})
+            budget = rnd.choice([0, 8, 100, 120, 128, 240, 250, 500])
+            skip = {"cost_cents": 0, "ev_cents": 0}
+            menus = [[o for o in d["options"] if o["eligible"]] + [skip] for d in pending]
+            brute = max(sum(round((o["ev_cents"] or 0) * 100) for o in combo)
+                        for combo in itertools.product(*menus) if sum(o["cost_cents"] for o in combo) <= budget)
+            decide._allocate(pending, budget)
+            chosen = [skip if d["action"] == "skip" else next(o for o in d["options"] if o["action"] == d["action"])
+                      for d in pending]
+            self.assertLessEqual(sum(o["cost_cents"] for o in chosen), budget)
+            self.assertEqual(sum(round((o["ev_cents"] or 0) * 100) for o in chosen), brute)
+            self.assertTrue(all(o is skip or o["eligible"] for o in chosen))
+
+    def test_ties_go_to_the_cheaper_touch_and_free_beats_skip(self):
+        def menu(*opts):
+            return {"invoice_id": "I", "action": None, "options": [
+                {"action": a, "cost_cents": c, "eligible": True, "ev_cents": ev, "why": None} for a, c, ev in opts]}
+        d = menu(("paypal_remind", 0, 50.0), ("sms", 8, 50.0))
+        decide._allocate([d], 100)
+        self.assertEqual(d["action"], "paypal_remind")
+        d = menu(("sms", 8, 50.0), ("voz", 120, 50.0))
+        decide._allocate([d], 500)
+        self.assertEqual(d["action"], "sms")
+        d = menu(("paypal_send", 0, None))
+        decide._allocate([d], 0)
+        self.assertEqual(d["action"], "paypal_send")
+        d = menu(("voz", 120, 30.0))
+        decide._allocate([d], 100)
+        self.assertEqual((d["action"], d["options"][0]["why"]), ("skip", "over_budget"))
+
+
+class ExecuteTests(unittest.TestCase):
+    def setUp(self):
+        self.con = db()
+        self.fake = FakePayPal()
+        self.rail = PayPalRail("cid", "secret", transport=self.fake)
+        debtor(self.con, "D1")
+
+    def meta(self, iid="INV-1"):
+        return json.loads(self.con.execute("SELECT metadata_json FROM invoices WHERE id = ?", (iid,)).fetchone()[0])
+
+    def test_send_creates_sends_and_logs_an_open_attempt(self):
+        invoice(self.con, "INV-1", "D1", 48000)
+        out = execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
+        self.assertEqual(out["status"], "done")
+        self.assertEqual([p for p in self.fake.paths() if p[1] != "/v1/oauth2/token"],
+                         [("POST", "/v2/invoicing/invoices"),
+                          ("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/send")])
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+        self.assertEqual(self.con.execute("SELECT channel, outcome, cost_cents FROM attempts").fetchall(),
+                         [("email", None, 0)])
+        self.assertEqual(plan(self.con, NOW)[0]["action"], "wait")                  # cadence starts now
+
+    def test_a_failed_send_reuses_the_draft(self):
+        invoice(self.con, "INV-1", "D1", 48000)
+        real = self.fake.__call__
+
+        def flaky(method, url, headers, body):
+            if url.endswith("/send") and not getattr(flaky, "done", False):
+                flaky.done = True
+                return 500, b"{}"
+            return real(method, url, headers, body)
+        rail = PayPalRail("cid", "secret", transport=flaky)
+        d = plan(self.con, NOW)[0]
+        with self.assertRaises(RailError):
+            execute(rail, self.con, d, NOTE, NOW)
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"})
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0)
+        execute(rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
+        creates = [p for p in self.fake.paths() if p == ("POST", "/v2/invoicing/invoices")]
+        self.assertEqual(len(creates), 1)
+        self.assertTrue(self.meta()["paypal_sent"])
+
+    def test_remind_calls_remind_once(self):
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        d = plan(self.con, NOW)[0]
+        execute(self.rail, self.con, d, NOTE, NOW)
+        with self.assertRaises(RailError):                                          # same decision run twice
+            execute(self.rail, self.con, d, NOTE, NOW + timedelta(hours=1))
+        self.assertEqual([p for p in self.fake.paths() if p[1] != "/v1/oauth2/token"],
+                         [("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/remind")])
+
+    def test_blocked_wait_and_skip_never_call_paypal(self):
+        for action in ("blocked", "wait", "skip"):
+            self.assertEqual(execute(self.rail, self.con, {"action": action, "invoice_id": "INV-1"}, NOTE, NOW),
+                             {"status": "no_call", "action": action})
+        self.assertEqual(self.fake.calls, [])
+
+    def test_the_qa_gate_runs_again_on_fresh_data(self):
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        d = plan(self.con, NOW)[0]
+        self.assertEqual(d["action"], "paypal_remind")
+        self.con.execute("UPDATE debtors SET opt_out = 1 WHERE id = 'D1'")           # opts out after the plan
+        with self.assertRaises(Blocked):
+            execute(self.rail, self.con, d, NOTE, NOW)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_record_appends_zero_amount_decisions(self):
+        invoice(self.con, "INV-1", "D1", 48000)
+        ds = plan(self.con, NOW)
+        self.assertEqual(record(self.con, ds, NOW), 1)
+        self.assertEqual(self.con.execute("SELECT kind, concept, amount_cents FROM ledger").fetchall(),
+                         [("decision", "prioritize_INV-1", 0)])
+
+
+class LearningTests(unittest.TestCase):
+    def setUp(self):
+        self.con = db()
+        for n in (1, 2, 3):
+            debtor(self.con, f"D{n}")
+            invoice(self.con, f"INV-{n}", f"D{n}", 48000, sent=True)
+
+    def touch(self, iid, did, ts):
+        self.con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, metadata_json)"
+                         " VALUES (?, ?, ?, 'email', '{\"rail\": \"paypal\", \"action\": \"paypal_remind\"}')",
+                         (ts.isoformat(), iid, did))
+
+    def test_outcomes_follow_last_touch_attribution(self):
+        self.touch("INV-1", "D1", NOW - timedelta(days=9))
+        self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
+                         ((NOW - timedelta(days=7)).isoformat(),))
+        self.touch("INV-2", "D2", NOW - timedelta(days=8))
+        self.touch("INV-3", "D3", NOW - timedelta(days=2))
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 1, "no_answer": 1, "open": 1})
+        got = dict(self.con.execute("SELECT invoice_id, outcome FROM attempts").fetchall())
+        self.assertEqual(got, {"INV-1": "paid", "INV-2": "no_answer", "INV-3": None})
+
+    def test_a_payment_after_the_window_is_not_attributed(self):
+        self.touch("INV-1", "D1", NOW - timedelta(days=20))
+        self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
+                         ((NOW - timedelta(days=10)).isoformat(),))
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 0, "no_answer": 1, "open": 0})
+
+    def test_a_newer_touch_closes_the_older_one(self):
+        self.touch("INV-1", "D1", NOW - timedelta(days=3))
+        self.touch("INV-1", "D1", NOW - timedelta(days=1))
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 0, "no_answer": 1, "open": 1})
+
+    def test_p_pay_learns_from_resolved_paypal_touches(self):
+        for k in range(5):
+            self.touch("INV-1", "D1", NOW - timedelta(days=60 - 8 * k))
+        self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 1000)",
+                         ((NOW - timedelta(days=59)).isoformat(),))
+        self.assertEqual(p_pay(self.con, "D1", "email"), (None, 0))
+        resolve_attempts(self.con, NOW)
+        p, n = p_pay(self.con, "D1", "email")
+        self.assertEqual((float(p), n), (0.2, 5))
+
+
+if __name__ == "__main__":
+    unittest.main()
