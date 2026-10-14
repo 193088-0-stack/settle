@@ -4,7 +4,8 @@ The route only moves bytes: rails/paypal.handle_webhook asks PayPal to verify th
 GET and books it once in the ledger. A booked payment is pushed to the dashboard as an 'earn' event. Network calls run
 in a worker thread, never on the event loop.
 
-Answers: 200 for booked, duplicate, not booked and ignored events (nothing left to do); 400 for a body that is not
+Answers: 200 for booked, duplicate, not booked, not ours (a PayPal invoice that does not point back to a Settle
+invoice: permanent, so PayPal must not retry it) and ignored events (nothing left to do); 400 for a body that is not
 JSON or a signature PayPal does not verify; 503 when PayPal is not configured on this box; 502 when verification, the
 GET or the booking could not be completed (the event is not acknowledged and nothing was booked).
 Configuration: PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET and PAYPAL_WEBHOOK_ID (rails/env.py).

@@ -6,6 +6,9 @@
     python3 scripts/paypal-plan.py --db app/settle.db --execute --budget-cents 240
         # sandbox only; needs PAYPAL_CLIENT_ID / PAYPAL_CLIENT_SECRET in the environment or in
         # /etc/omen/agentes/paypal-sandbox.env. Without them it refuses before any call.
+        # It first books what PayPal already reports as paid (paypal-sync), then plans, then acts; before a reminder,
+        # an sms or a call it reads the invoice again and stops if PayPal no longer awaits payment. An sms or call is
+        # handed off with its attempt_id; the skill confirms it with scripts/paypal-handoff.py.
 
 The numbers come from rails/decide.py (deterministic). The note PayPal prints on a new invoice is drafted by
 Claude Haiku (rails/note.py) when ANTHROPIC_API_KEY is in the environment or in /etc/omen/agentes/anthropic.env,
@@ -23,8 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rails.decide import execute, plan, record  # noqa: E402
-from rails.paypal import Blocked, PayPalRail, RailError  # noqa: E402
+from rails.decide import execute, plan, record, resolve_attempts  # noqa: E402
+from rails.paypal import Blocked, PayPalRail, RailError, sync_paid  # noqa: E402
 from rails.note import Claude, note_for_decision  # noqa: E402
 from rails.env import PAYPAL_ENV as ENV_FILE, anthropic_key, paypal_credentials as credentials  # noqa: E402
 
@@ -81,7 +84,7 @@ def show(decisions: list[dict], budget: int, demo: bool) -> None:
     print(f"\nexpected loss avoided this run: {usd(avoided)}")
 
 
-def main() -> int:
+def main(argv=None, rail_factory=PayPalRail) -> int:
     ap = argparse.ArgumentParser()
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--demo", action="store_true")
@@ -89,24 +92,32 @@ def main() -> int:
     ap.add_argument("--budget-cents", type=int, default=0)
     ap.add_argument("--execute", action="store_true")
     ap.add_argument("--json", action="store_true")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     now = datetime.now(timezone.utc)
+    rail = None
+    if a.execute:                                   # refuse before reading anything or calling anyone
+        if a.demo:
+            print("refused: --execute needs a real Settle DB, not demo data", file=sys.stderr)
+            return 2
+        creds = credentials()
+        if creds is None:
+            print(f"refused: no sandbox credentials (env or {ENV_FILE}); nothing was sent", file=sys.stderr)
+            return 2
+        rail = rail_factory(*creds)
     con = demo_db(now) if a.demo else sqlite3.connect(a.db, isolation_level=None)
+    if rail is not None:   # book what PayPal already has before planning (Ayanami's review of 6a3acd0, fix a)
+        synced = sync_paid(rail, con)
+        print(json.dumps({"sync_before_plan": {"invoices_read": len(synced),
+                                               "booked_cents": sum(r["delta_cents"] for r in synced),
+                                               "errors": sum(r["status"] == "error" for r in synced)},
+                          "attempts_resolved": resolve_attempts(con, now)}, sort_keys=True))
     decisions = plan(con, now, budget_cents=a.budget_cents)
     if a.json:
         print(json.dumps(decisions, indent=1, sort_keys=True))
     else:
         show(decisions, a.budget_cents, a.demo)
-    if not a.execute:
+    if rail is None:
         return 0
-    if a.demo:
-        print("refused: --execute needs a real Settle DB, not demo data", file=sys.stderr)
-        return 2
-    creds = credentials()
-    if creds is None:
-        print(f"refused: no sandbox credentials (env or {ENV_FILE}); nothing was sent", file=sys.stderr)
-        return 2
-    rail = PayPalRail(*creds)
     key = anthropic_key()
     claude = Claude(key) if key else None
     print(f"note: {'Claude Haiku behind the gate' if claude else 'fixed template (no ANTHROPIC_API_KEY)'}")
@@ -118,6 +129,9 @@ def main() -> int:
             if n:
                 out["note"] = {"source": n["source"], "why": n["why"]}
             print(d["invoice_id"], out)
+            if out.get("status") == "handoff":   # credited only once the skill confirms it (rails/decide.py)
+                print(f"    confirm: python3 scripts/paypal-handoff.py --db {a.db} --attempt {out['attempt_id']}"
+                      " --done | --not-done")
         except (Blocked, RailError) as e:
             print(d["invoice_id"], {"status": "stopped", "why": str(e)})
     return 0

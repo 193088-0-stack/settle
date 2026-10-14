@@ -29,7 +29,9 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
 - **Webhook route:** `POST /paypal/webhook` in the sidecar (`app/paypal_webhook.py`, mounted by `app/sidecar.py`). It
   only moves bytes to `handle_webhook`; PayPal's verification and the GET run in a worker thread, not on the event
   loop. A booked payment is pushed to the dashboard as an `earn` event (`rail: paypal`, commission 0: the fee model on
-  PayPal is still Enrique's decision). Answers: 200 for booked, duplicate, not booked and ignored events; 400 for a
+  PayPal is still Enrique's decision). Answers: 200 for booked, duplicate, not booked, ignored and not ours (a PayPal
+  invoice whose Settle invoice does not store its id, or with no Settle invoice: permanent, so PayPal must not retry
+  it; the same point-back rule as the sync, Ayanami's notes 3 and 4); 400 for a
   body that is not a JSON object or a signature PayPal does not verify; 503 when PayPal is not configured; 502 when
   the verification, the GET or the booking could not be completed. PayPal (developer.paypal.com/api/rest/webhooks,
   read 2026-10-14 09:36): "Any non-2xx status code will cause PayPal to reattempt delivery up to 25 times over the
@@ -60,16 +62,27 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
   across invoices: with equal total EV the knapsack may spend more than needed; Ayanami's review, note 3).
 - **Paid touches (sms, voz):** carried out by the Twilio skills (`skills/settle-place-call.md`; the sms skill is not in
   the repo yet), but `execute` records the touch in `attempts` before the handoff (cost from `COST_CENTS`, outcome
-  open, `rail: handoff`), after re-checking opt-out, consent and phone on fresh data. So the 7-day cadence holds for
-  every channel, and `resolve_attempts` credits a payment that follows a call to the call (Ayanami's review of
-  f3de998: before this, a $2.40 budget could order 3 calls in 3 days on the same invoice).
+  open, `rail: handoff`, `handoff: pending`), after re-checking opt-out, consent and phone on fresh data, and returns
+  its `attempt_id`. So the 7-day cadence holds for every channel (Ayanami's review of f3de998). The skill reports the
+  result with `scripts/paypal-handoff.py --attempt <id> --done | --not-done` (`confirm_handoff`). Only a handoff
+  confirmed as placed can be credited with a payment; one reported not placed, or never confirmed within the window,
+  ends `not_placed` and P_pay does not count it; an unconfirmed handoff holds the previous touch's window open until
+  it is confirmed (Ayanami's review of 6a3acd0, case B).
+- **No touch on what PayPal no longer awaits:** before a reminder, an sms or a call, `execute` GETs the PayPal
+  invoice and stops unless it points back to the Settle invoice and its status is SENT, UNPAID or PARTIALLY_PAID (the
+  three of the spec's 16 whose description says the payer still owes; a test pins the 16, so a new state fails the
+  suite). `paypal-plan.py --execute` runs the sync first, and the sync keeps PayPal's status in the invoice metadata,
+  so `plan` skips a CANCELLED invoice (Ayanami's review of 6a3acd0, cases A and C).
 - **No data, no spend:** a paid touch needs at least 5 resolved attempts on that channel for that debtor.
 - **Loss avoided:** a paid touch with EV < 0 is refused and listed with its expected loss.
 - **Cadence:** one touch per invoice per 7 days (this repo's policy, not a PayPal rule), in `plan` and again in
   `execute`. Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
   re-runs on fresh debtor data before every PayPal call. A draft left by a failed send is reused, never duplicated.
-- **Learning:** `resolve_attempts` labels PayPal and handoff touches `paid` / `no_answer` by last-touch attribution
-  with a fixed 7-day window; `P_pay` counts resolved attempts only. `scripts/paypal-sync.py` runs it after booking.
+- **Learning:** `resolve_attempts` labels PayPal touches and confirmed handoffs `paid` / `no_answer` by last-touch
+  attribution with a fixed 7-day window; `P_pay` counts resolved attempts only, never `not_placed`.
+  `scripts/paypal-sync.py` runs it after booking. Limit: a payment is booked when the webhook or the sync sees it, not
+  at PayPal's payment time (Ayanami's note 2; `payment_date` in the spec has no time of day); `--execute` syncs first,
+  so the lag is at most one run.
 - **CLI:** `python3 scripts/paypal-plan.py --demo` (labeled demo data, no network) · `--db app/settle.db` (plan only)
   · `--execute` (sandbox only; needs `PAYPAL_CLIENT_ID` / `PAYPAL_CLIENT_SECRET`; refuses with demo data).
 - **Not verified yet:** whether the sandbox reports fees; PayPal's own fee rounding; the sms/voz costs are the June

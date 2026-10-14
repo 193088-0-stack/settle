@@ -14,9 +14,13 @@ For every open invoice it prices each possible touch before taking it:
 - One touch per invoice per REMIND_EVERY_DAYS (policy of this repo, not a PayPal rule). Opt-out or missing consent
   blocks everything, PayPal's own email included. A paid touch with EV < 0 is refused and its expected loss is
   recorded: that is the loss Settle avoided by not taking it.
-- resolve_attempts() closes the loop: a PayPal or handoff (sms/voz) touch is 'paid' if a recovery was booked after it
-  and before the next touch (last-touch attribution, our policy), 'no_answer' once the window passes without one.
-  execute() records sms/voz touches before handing them to the Twilio skills, so cadence and learning see them.
+- resolve_attempts() closes the loop: a PayPal touch, or a handoff (sms/voz) its skill confirmed as placed, is 'paid'
+  if a recovery was booked after it and before the next touch (last-touch attribution, our policy), 'no_answer' once
+  the window passes without one. execute() records sms/voz touches before handing them to the Twilio skills (so the
+  cadence sees them) and returns the attempt id; confirm_handoff() records whether the call or sms was placed. A
+  handoff never confirmed, or reported as not placed, ends 'not_placed': never credited, and P_pay does not count it.
+- Before any follow-up touch (remind, sms, voz) execute() GETs the PayPal invoice and stops unless PayPal still awaits
+  payment (rails.paypal.AWAITING), so a paid or cancelled invoice is never touched (Ayanami's review of 6a3acd0).
 
 Contract and sources: docs/PAYPAL-RAIL.md. Stdlib only.
 """
@@ -29,7 +33,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from functools import reduce
 from math import gcd
 
-from rails.paypal import Blocked, PayPalRail, RailError
+from rails.paypal import AWAITING, Blocked, PayPalRail, RailError, qa, still_awaited
 
 # PayPal US, "Invoicing Transaction Rates" (paypal.com/us/business/paypal-business-fees, read 2026-10-14 07:50 CST):
 #   "PayPal Checkout, Pay with Venmo, or PayPal Guest Checkout" 3.49% + fixed fee
@@ -65,7 +69,7 @@ def paypal_fee_cents(amount_cents: int, method: str = "paypal_checkout", interna
 def p_pay(con: sqlite3.Connection, debtor_id: str, channel: str, min_n: int = MIN_N):
     """(P, n) from resolved attempts (outcome not NULL). P is None when n < min_n."""
     n, paid = con.execute("SELECT COUNT(*), COALESCE(SUM(outcome = 'paid'), 0) FROM attempts"
-                          " WHERE debtor_id = ? AND channel = ? AND outcome IS NOT NULL",
+                          " WHERE debtor_id = ? AND channel = ? AND outcome IS NOT NULL AND outcome != 'not_placed'",
                           (debtor_id, channel)).fetchone()
     return (Decimal(paid) / Decimal(n) if n >= min_n else None), n
 
@@ -80,6 +84,11 @@ def _meta(raw) -> dict:
         return json.loads(raw or "{}") or {}
     except ValueError:
         return {}
+
+
+def _real(meta: dict) -> bool:
+    """False only for a handoff its skill has not confirmed as placed (pending, legacy without the key, or not_done)."""
+    return meta.get("rail") != "handoff" or meta.get("handoff") == "done"
 
 
 def _parse(ts: str) -> datetime:
@@ -154,6 +163,10 @@ def plan(con: sqlite3.Connection, now: datetime, budget_cents: int = 0, method: 
             continue
         if not email:
             d.update(action="blocked", reason="contact_email_missing")  # PayPal reaches the debtor by email only
+            continue
+        ps = meta.get("paypal_status")              # last read by paypal-sync (rails.paypal.sync_paid)
+        if ps and ps not in AWAITING:
+            d.update(action="skip", reason=f"paypal_status_{ps}: PayPal no longer awaits payment")
             continue
         if due <= fee:
             d.update(action="skip", reason="paypal_fee_exceeds_due")
@@ -240,15 +253,26 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
         raise RailError("touched inside the cadence window: plan is stale")
     if a in ("sms", "voz"):
         # A paid touch is carried out by a Twilio skill, but Settle records it here, before the handoff: the cadence
-        # then holds for every channel and resolve_attempts can credit a payment to the call (Ayanami's review, 09:19).
+        # then holds for every channel (Ayanami's review, 09:19). It is credited only once the skill confirms it.
         if opt_out or not consent:
             raise Blocked("debtor opted out or consent missing: plan is stale")
         if not phone:
             raise RailError("no phone: plan is stale")
-        _write(con, ("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents, metadata_json)"
-                     " VALUES (?, ?, ?, ?, NULL, ?, ?)",
-                     (now.isoformat(), inv_id, debtor_id, a, COST_CENTS[a], json.dumps({"rail": "handoff", "action": a}))))
-        return {"status": "handoff", "skill": "settle-place-call" if a == "voz" else "settle-send-sms"}
+        if not meta.get("paypal_sent"):
+            raise RailError("not sent on PayPal yet: plan is stale")
+        still_awaited(rail, meta["paypal_invoice_id"], inv_id)    # never call about a paid or cancelled invoice
+        _tx(con)
+        try:
+            att_id = con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents,"
+                                 " metadata_json) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+                                 (now.isoformat(), inv_id, debtor_id, a, COST_CENTS[a],
+                                  json.dumps({"rail": "handoff", "action": a, "handoff": "pending"}))).lastrowid
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        return {"status": "handoff", "skill": "settle-place-call" if a == "voz" else "settle-send-sms",
+                "attempt_id": att_id}
     writes = []
     if a == "paypal_send":
         if meta.get("paypal_sent"):
@@ -263,6 +287,8 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
     elif a == "paypal_remind":
         if not meta.get("paypal_sent"):
             raise RailError("not sent on PayPal yet: plan is stale")
+        qa(debtor, note)                                          # local gate first: a blocked debtor costs no call
+        still_awaited(rail, meta["paypal_invoice_id"], inv_id)    # never remind a paid or cancelled invoice
         rail.remind(meta["paypal_invoice_id"], debtor, note)
     else:
         raise RailError(f"unknown action {a}")
@@ -273,23 +299,66 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
     return {"status": "done", "action": a, "paypal_invoice_id": meta["paypal_invoice_id"]}
 
 
-def resolve_attempts(con: sqlite3.Connection, now: datetime, window_days: int = REMIND_EVERY_DAYS) -> dict:
-    """Give an outcome to open PayPal touches (outcome NULL): 'paid' when a recovery for the invoice was booked after
-    the touch, before the next touch and within window_days; 'no_answer' when a newer touch exists or the window
-    passed. Our attribution policy (last touch, fixed window), so P_pay learns from what PayPal actually paid and the
-    result does not depend on when this runs."""
+def confirm_handoff(con: sqlite3.Connection, attempt_id: int, done: bool, now: datetime) -> dict:
+    """Called by the Twilio skill (or scripts/paypal-handoff.py) once the sms or the call was placed (done=True) or
+    could not be (done=False). Only a handoff confirmed as placed can be credited with a payment; one reported as not
+    placed ends 'not_placed' now and P_pay does not count it. Confirming twice is refused. The cadence is unchanged:
+    the touch was recorded when it was handed off, placed or not."""
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
-    counts = {"paid": 0, "no_answer": 0, "open": 0}
     _tx(con)
     try:
-        rows = con.execute("SELECT id, ts, invoice_id FROM attempts WHERE outcome IS NULL AND invoice_id IS NOT NULL"
-                           " AND json_extract(metadata_json, '$.rail') IN ('paypal', 'handoff') ORDER BY ts").fetchall()
-        for att_id, ts, inv in rows:
+        row = con.execute("SELECT outcome, metadata_json FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        meta = _meta(row[1]) if row else {}
+        if meta.get("rail") != "handoff":
+            raise RailError("not a handoff attempt")
+        if row[0] is not None or meta.get("handoff", "pending") != "pending":
+            raise RailError("handoff already confirmed or resolved")
+        meta.update(handoff="done" if done else "not_done", confirmed_at=now.isoformat())
+        con.execute("UPDATE attempts SET metadata_json = ?, outcome = ? WHERE id = ?",
+                    (json.dumps(meta), None if done else "not_placed", attempt_id))
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return {"attempt_id": attempt_id, "handoff": meta["handoff"]}
+
+
+def resolve_attempts(con: sqlite3.Connection, now: datetime, window_days: int = REMIND_EVERY_DAYS) -> dict:
+    """Give an outcome to open touches (outcome NULL): 'paid' when a recovery for the invoice was booked after the
+    touch, before the next touch and within window_days; 'no_answer' when a newer touch exists or the window passed.
+    Our attribution policy (last touch, fixed window), so P_pay learns from what PayPal actually paid and, for a given
+    ledger, the result does not depend on when this runs. A handoff counts only if its skill confirmed it as placed:
+    one still unconfirmed when its window passes ends 'not_placed' (never credited, not counted by P_pay), and an
+    unconfirmed handoff does not close the previous touch's window. Limit: the ledger books a payment when the webhook
+    or paypal-sync sees it, not at PayPal's payment time (Ayanami's review of 6a3acd0, note 2); --execute syncs first,
+    so the lag is at most one run."""
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    counts = {"paid": 0, "no_answer": 0, "not_placed": 0, "open": 0}
+    _tx(con)
+    try:
+        rows = con.execute("SELECT id, ts, invoice_id, metadata_json FROM attempts WHERE outcome IS NULL"
+                           " AND invoice_id IS NOT NULL AND json_extract(metadata_json, '$.rail') IN ('paypal', 'handoff')"
+                           " ORDER BY ts").fetchall()
+        live = []
+        for att_id, ts, inv, raw in rows:                # first: handoffs nobody confirmed as placed are never credited
+            if _real(_meta(raw)):
+                live.append((att_id, ts, inv))
+            elif now - _parse(ts) >= timedelta(days=window_days):
+                con.execute("UPDATE attempts SET outcome = 'not_placed' WHERE id = ?", (att_id,))
+                counts["not_placed"] += 1
+            else:
+                counts["open"] += 1
+        for att_id, ts, inv in live:
             t0 = _parse(ts)
-            nxt = [t for (s,) in con.execute("SELECT ts FROM attempts WHERE invoice_id = ? AND id != ?", (inv, att_id))
-                   if (t := _parse(s)) > t0]
+            later = [(t, _meta(m), o) for (s, m, o) in con.execute(
+                "SELECT ts, metadata_json, outcome FROM attempts WHERE invoice_id = ? AND id != ?", (inv, att_id))
+                if (t := _parse(s)) > t0]
+            nxt = [t for t, m, o in later if _real(m)]
             t1 = min(nxt) if nxt else None
             end = min(t1, t0 + timedelta(days=window_days)) if t1 else t0 + timedelta(days=window_days)
+            if any(o is None and not _real(m) and t < end for t, m, o in later):
+                counts["open"] += 1                      # a handoff inside this window is unconfirmed: decide later
+                continue
             paid = any(t0 <= _parse(s) < end for (s,) in con.execute(
                 "SELECT ts FROM ledger WHERE kind = 'earn' AND concept = ?", (f"recovery_{inv}",)))
             if paid:

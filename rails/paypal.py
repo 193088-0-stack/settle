@@ -25,6 +25,12 @@ DISCLOSURE = ("asistente de ia", "ai assistant")                       # skills/
 OPT_OUT = ("responde stop", "reply stop", "para no recibir más")         # skills/settle-qa.md, check 4
 BOOKABLE = {"PAID", "MARKED_AS_PAID", "PAID_EXTERNAL", "PARTIALLY_PAID"}  # PAYMENT_PENDING is never booked
 SETTLED = {"PAID", "MARKED_AS_PAID", "PAID_EXTERNAL"}
+# A follow-up touch (remind, sms, voz) goes only while PayPal still awaits the payer. Of the 16 states of the spec's
+# invoice_status enum, these are the ones whose description says the payer still owes: SENT "The payment is awaited
+# from the payer", UNPAID "The invoicer is yet to receive the payment from the payer", PARTIALLY_PAID "The payer has
+# partially paid". Everything else stops the touch (paid, pending review, cancelled, refunded, draft, scheduled,
+# shared outside PayPal). tests/test_decide.py classifies all 16, so a new state in the spec fails the suite.
+AWAITING = {"SENT", "UNPAID", "PARTIALLY_PAID"}
 _PAYPAL_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 _SIG_HEADERS = {"auth_algo": "paypal-auth-algo", "cert_url": "paypal-cert-url",
                 "transmission_id": "paypal-transmission-id", "transmission_sig": "paypal-transmission-sig",
@@ -37,6 +43,24 @@ class Blocked(Exception):
 
 class RailError(Exception):
     """PayPal answered something the rail will not act on."""
+
+
+class NotAwaiting(RailError):
+    """PayPal no longer awaits payment on this invoice: no touch (paypal-sync books what was paid)."""
+
+
+def points_back(inv: dict, paypal_id, ref) -> bool:
+    """The one rule the sync, the webhook and execute share: PayPal's invoice and Settle's point at each other
+    (same PayPal id, and detail.reference = the Settle invoice id)."""
+    return bool(paypal_id) and inv.get("id") == paypal_id and (inv.get("detail") or {}).get("reference") == ref
+
+
+def _stored_paypal_id(raw):
+    try:
+        meta = json.loads(raw or "{}")
+    except ValueError:
+        return None
+    return meta.get("paypal_invoice_id") if isinstance(meta, dict) else None
 
 
 def http_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes]:
@@ -231,7 +255,28 @@ def handle_webhook(rail: PayPalRail, con: sqlite3.Connection, headers: dict, raw
     pid = (res.get("invoice") or {}).get("id") or res.get("id")  # resource shape unverified: accept both
     if not pid:
         raise RailError("no invoice id in the event resource")
-    return book_payment(con, rail.get(pid), event_id=event.get("id"))
+    inv = rail.get(pid)
+    ref = (inv.get("detail") or {}).get("reference")
+    row = con.execute("SELECT metadata_json FROM invoices WHERE id = ?", (ref,)).fetchone() if isinstance(ref, str) else None
+    if inv.get("id") != pid or not points_back(inv, _stored_paypal_id(row[0]) if row else None, ref):
+        # Permanent, so a 2xx: a non-2xx would make PayPal retry it 25 times (Ayanami's review of 6a3acd0, notes 3-4).
+        # Same rule as sync_paid: the Settle invoice must store this PayPal id and PayPal's must reference it back.
+        why = ("PayPal answered another invoice" if inv.get("id") != pid else
+               "no Settle invoice with this reference" if row is None else
+               "PayPal invoice does not point back to this Settle invoice")
+        return {"status": "not_ours", "paypal_invoice_id": pid, "invoice_id": ref if row else None, "delta_cents": 0,
+                "why": why}
+    return book_payment(con, inv, event_id=event.get("id"))
+
+
+def still_awaited(rail: PayPalRail, paypal_id: str, ref: str) -> dict:
+    """GET the PayPal invoice before a follow-up touch; raise unless it is ours and PayPal still awaits payment."""
+    inv = rail.get(paypal_id)
+    if not points_back(inv, paypal_id, ref):
+        raise RailError("PayPal invoice does not point back to this Settle invoice")
+    if inv.get("status") not in AWAITING:
+        raise NotAwaiting(f"PayPal no longer awaits payment ({inv.get('status')}): no touch; paypal-sync books it")
+    return inv
 
 
 def sync_paid(rail: PayPalRail, con: sqlite3.Connection) -> list[dict]:
@@ -239,7 +284,8 @@ def sync_paid(rail: PayPalRail, con: sqlite3.Connection) -> list[dict]:
     invoice already sent on PayPal, read the PayPal invoice and book what it reports as paid through book_payment,
     so a payment the webhook already booked books 0. The PayPal invoice must point back to the same Settle invoice
     (same PayPal id, detail.reference = Settle id); otherwise nothing is booked. One failing invoice does not stop
-    the others: its error is reported in the result."""
+    the others: its error is reported in the result. PayPal's status is kept in the invoice metadata (paypal_status),
+    so the decision layer stops planning touches on an invoice PayPal no longer awaits (e.g. CANCELLED)."""
     out = []
     for ref, raw in con.execute("SELECT id, metadata_json FROM invoices WHERE status = 'open' ORDER BY id").fetchall():
         try:
@@ -252,9 +298,12 @@ def sync_paid(rail: PayPalRail, con: sqlite3.Connection) -> list[dict]:
             continue
         try:
             inv = rail.get(pid)
-            if inv.get("id") != pid or (inv.get("detail") or {}).get("reference") != ref:
+            if not points_back(inv, pid, ref):
                 raise RailError("PayPal invoice does not point back to this Settle invoice")
             res = book_payment(con, inv)
+            if meta.get("paypal_status") != inv.get("status"):   # plan() skips what PayPal no longer awaits
+                con.execute("UPDATE invoices SET metadata_json = json_set(COALESCE(metadata_json, '{}'),"
+                            " '$.paypal_status', ?) WHERE id = ?", (inv.get("status"), ref))
         except RailError as e:
             res = {"status": "error", "why": str(e), "delta_cents": 0}
         out.append({**res, "invoice_id": ref, "paypal_invoice_id": pid})

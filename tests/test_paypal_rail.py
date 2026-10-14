@@ -244,6 +244,26 @@ class WebhookTests(unittest.TestCase):
         self.fake.invoice.update(status="PAID", payments={"paid_amount": {"currency_code": "USD", "value": "480.00"}})
         self.rail = PayPalRail("id", "secret", transport=self.fake)
         self.con = make_db()
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-0101'",   # a webhook only for what we sent
+                         (json.dumps({"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True}),))
+
+    def test_an_invoice_that_is_not_ours_is_acknowledged_and_books_nothing(self):
+        # Ayanami's review of 6a3acd0, notes 3 and 4: permanent, so 2xx (not_ours), and the same rule as sync_paid
+        raw = json.dumps(self.event()).encode()
+        self.fake.invoice["detail"]["reference"] = "OTRA-REF"                       # no such Settle invoice
+        self.assertEqual(handle_webhook(self.rail, self.con, SIG, raw, "W")["status"], "not_ours")
+        self.fake.invoice["detail"]["reference"] = "INV-0101"                       # Settle stores another PayPal id
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-0101'",
+                         (json.dumps({"paypal_invoice_id": "INV2-BBBB-NO", "paypal_sent": True}),))
+        out = handle_webhook(self.rail, self.con, SIG, raw, "W")
+        self.assertEqual((out["status"], out["invoice_id"]), ("not_ours", "INV-0101"))
+        self.assertEqual(earned(self.con), (0, 0))
+        self.assertEqual(self.con.execute("SELECT status FROM invoices WHERE id='INV-0101'").fetchone()[0], "open")
+
+    def test_paypal_answering_another_invoice_is_not_ours(self):
+        self.fake.invoice["id"] = "INV2-ZZZZ"
+        out = handle_webhook(self.rail, self.con, SIG, json.dumps(self.event()).encode(), "W")
+        self.assertEqual((out["status"], out["why"], earned(self.con)), ("not_ours", "PayPal answered another invoice", (0, 0)))
 
     def test_verified_event_books_from_a_fresh_get(self):
         raw = json.dumps(self.event(), separators=(",", ":")).encode()   # not json.dumps' default: a re-serialized echo fails

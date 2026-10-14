@@ -2,6 +2,7 @@
 Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import json
+from decimal import Decimal
 import sqlite3
 import sys
 import unittest
@@ -13,8 +14,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from rails import decide  # noqa: E402
-from rails.decide import execute, p_pay, paypal_fee_cents, plan, record, resolve_attempts  # noqa: E402
-from rails.paypal import Blocked, PayPalRail, RailError, book_payment  # noqa: E402
+from rails.decide import confirm_handoff, execute, p_pay, paypal_fee_cents, plan, record, resolve_attempts  # noqa: E402
+from rails import paypal  # noqa: E402
+from rails.paypal import AWAITING, Blocked, NotAwaiting, PayPalRail, RailError, book_payment, still_awaited, sync_paid  # noqa: E402
 from test_paypal_rail import NOTE, FakePayPal  # noqa: E402
 
 NOW = datetime(2026, 10, 14, 14, 0, tzinfo=timezone.utc)
@@ -225,10 +227,16 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual((d["action"], d["options"][0]["why"]), ("skip", "over_budget"))
 
 
+def awaiting(fake, ref="INV-1", status="SENT"):
+    """The PayPal invoice our tests sent: it points back to Settle's INV-1 and PayPal awaits the payer."""
+    fake.invoice["detail"]["reference"], fake.invoice["status"] = ref, status
+    return fake
+
+
 class ExecuteTests(unittest.TestCase):
     def setUp(self):
         self.con = db()
-        self.fake = FakePayPal()
+        self.fake = awaiting(FakePayPal())
         self.rail = PayPalRail("cid", "secret", transport=self.fake)
         debtor(self.con, "D1")
 
@@ -274,7 +282,8 @@ class ExecuteTests(unittest.TestCase):
         with self.assertRaises(RailError):                                          # same decision run twice
             execute(self.rail, self.con, d, NOTE, NOW + timedelta(hours=1))
         self.assertEqual([p for p in self.fake.paths() if p[1] != "/v1/oauth2/token"],
-                         [("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/remind")])
+                         [("GET", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD"),     # still awaited? then remind
+                          ("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/remind")])
 
     def test_blocked_wait_and_skip_never_call_paypal(self):
         for action in ("blocked", "wait", "skip"):
@@ -304,7 +313,8 @@ class HandoffTests(unittest.TestCase):
 
     def setUp(self):
         self.con = db()
-        self.rail = PayPalRail("cid", "secret", transport=FakePayPal())
+        self.fake = awaiting(FakePayPal())
+        self.rail = PayPalRail("cid", "secret", transport=self.fake)
         debtor(self.con, "D1")
         invoice(self.con, "INV-1", "D1", 48000, sent=True)
         history(self.con, "D1", "voz", 20, 5)
@@ -313,7 +323,9 @@ class HandoffTests(unittest.TestCase):
     def test_a_call_is_recorded_so_the_next_day_waits(self):
         d = plan(self.con, NOW, budget_cents=120)[0]
         self.assertEqual(d["action"], "voz")
-        self.assertEqual(execute(self.rail, self.con, d, "", NOW)["status"], "handoff")
+        out = execute(self.rail, self.con, d, "", NOW)
+        self.assertEqual((out["status"], out["skill"]), ("handoff", "settle-place-call"))
+        self.assertIsInstance(out["attempt_id"], int)
         row = self.con.execute("SELECT channel, outcome, cost_cents, json_extract(metadata_json, '$.rail')"
                                " FROM attempts WHERE invoice_id = 'INV-1'").fetchall()
         self.assertEqual(row, [("voz", None, 120, "handoff")])
@@ -327,10 +339,12 @@ class HandoffTests(unittest.TestCase):
                          ((NOW - timedelta(days=9)).isoformat(),))
         t_call = NOW - timedelta(days=2)
         d = plan(self.con, t_call, budget_cents=120)[0]
-        self.assertEqual(execute(self.rail, self.con, d, "", t_call)["status"], "handoff")
+        out = execute(self.rail, self.con, d, "", t_call)
+        self.assertEqual(confirm_handoff(self.con, out["attempt_id"], True, t_call + timedelta(minutes=5)),
+                         {"attempt_id": out["attempt_id"], "handoff": "done"})              # the skill placed the call
         self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
                          ((t_call + timedelta(hours=3)).isoformat(),))
-        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 1, "no_answer": 1, "open": 0})
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 1, "no_answer": 1, "not_placed": 0, "open": 0})
         got = dict(self.con.execute("SELECT channel, outcome FROM attempts WHERE invoice_id = 'INV-1'").fetchall())
         self.assertEqual(got, {"email": "no_answer", "voz": "paid"})
         p, n = p_pay(self.con, "D1", "voz")
@@ -345,6 +359,132 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaises(RailError):
             execute(self.rail, self.con, d, "", NOW)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 0)
+
+
+STATES = ["DRAFT", "SENT", "SCHEDULED", "PAID", "MARKED_AS_PAID", "CANCELLED", "REFUNDED", "PARTIALLY_PAID",
+          "PARTIALLY_REFUNDED", "MARKED_AS_REFUNDED", "UNPAID", "PAYMENT_PENDING", "AUTO_CANCELLED", "PAID_EXTERNAL",
+          "REFUNDED_EXTERNAL", "SHARED"]
+
+
+class StillAwaitedTests(unittest.TestCase):
+    """Ayanami's review of 6a3acd0: no reminder, sms or call on an invoice PayPal no longer awaits (A and C), and a
+    handoff is credited only once its skill confirms it was placed (B)."""
+
+    def setUp(self):
+        self.con = db()
+        self.fake = awaiting(FakePayPal())
+        self.rail = PayPalRail("cid", "secret", transport=self.fake)
+        debtor(self.con, "D1")
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        history(self.con, "D1", "voz", 20, 5)
+        history(self.con, "D1", "email", 20, 1)
+        self.con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, metadata_json) VALUES"
+                         " (?, 'INV-1', 'D1', 'email', '{\"rail\": \"paypal\", \"action\": \"paypal_send\"}')",
+                         ((NOW - timedelta(days=8)).isoformat(),))
+
+    def calls(self):
+        return [p for p in self.fake.paths() if p[1] != "/v1/oauth2/token"]
+
+    def handoffs(self):
+        return self.con.execute("SELECT COUNT(*) FROM attempts WHERE json_extract(metadata_json, '$.rail') = 'handoff'"
+                                ).fetchone()[0]
+
+    def test_the_spec_has_16_states_and_only_three_await_the_payer(self):
+        spec = json.loads((ROOT / "vendor" / "paypal" / "invoicing_v2.json").read_text())
+        self.assertEqual(spec["components"]["schemas"]["invoice_status"]["enum"], STATES)   # a new state fails here
+        self.assertEqual(AWAITING, {"SENT", "UNPAID", "PARTIALLY_PAID"})
+        for st in STATES:
+            self.fake.invoice["status"] = st
+            if st in AWAITING:
+                self.assertEqual(still_awaited(self.rail, "INV2-AAAA-BBBB-CCCC-DDDD", "INV-1")["status"], st)
+            else:
+                with self.assertRaises(NotAwaiting):
+                    still_awaited(self.rail, "INV2-AAAA-BBBB-CCCC-DDDD", "INV-1")
+
+    def test_a_already_paid_on_paypal_no_call_and_no_credit(self):
+        self.fake.invoice.update(status="PAID", payments={"paid_amount": {"currency_code": "USD", "value": "480.00"}})
+        d = plan(self.con, NOW, budget_cents=240)[0]
+        self.assertEqual(d["action"], "voz")                                   # Settle does not know yet
+        with self.assertRaises(NotAwaiting):
+            execute(self.rail, self.con, d, "", NOW)
+        self.assertEqual((self.calls(), self.handoffs()), ([("GET", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD")], 0))
+        self.assertEqual([r["status"] for r in sync_paid(self.rail, self.con)], ["booked"])
+        resolve_attempts(self.con, NOW + timedelta(days=1))
+        self.assertEqual(p_pay(self.con, "D1", "voz"), (Decimal("0.25"), 20))   # the call took no credit
+
+    def test_a_remind_on_a_paid_invoice_is_not_sent(self):
+        self.con.execute("DELETE FROM attempts WHERE invoice_id = 'INV-1'")
+        self.fake.invoice["status"] = "MARKED_AS_PAID"
+        d = plan(self.con, NOW)[0]
+        self.assertEqual(d["action"], "paypal_remind")
+        with self.assertRaises(NotAwaiting):
+            execute(self.rail, self.con, d, NOTE, NOW)
+        self.assertNotIn("/remind", "".join(p for _, p in self.calls()))
+
+    def test_c_cancelled_on_paypal_stops_the_plan_after_a_sync(self):
+        self.fake.invoice["status"] = "CANCELLED"
+        stale = plan(self.con, NOW, budget_cents=240)[0]
+        self.assertEqual([r["status"] for r in sync_paid(self.rail, self.con)], ["not_booked"])
+        d = plan(self.con, NOW, budget_cents=240)[0]
+        self.assertEqual((d["action"], d["reason"].split(":")[0]), ("skip", "paypal_status_CANCELLED"))
+        with self.assertRaises(NotAwaiting):                                  # a stale plan is stopped by the GET
+            execute(self.rail, self.con, stale, "", NOW)
+        self.assertEqual(self.handoffs(), 0)
+
+    def test_an_invoice_that_does_not_point_back_is_never_touched(self):
+        self.fake.invoice["detail"]["reference"] = "INV-OTHER"
+        d = plan(self.con, NOW, budget_cents=240)[0]
+        with self.assertRaises(RailError):
+            execute(self.rail, self.con, d, "", NOW)
+        self.assertEqual(self.handoffs(), 0)
+
+    def test_b_a_handoff_never_confirmed_is_never_credited(self):
+        t_call = NOW - timedelta(days=8)
+        self.con.execute("UPDATE attempts SET ts = ? WHERE invoice_id = 'INV-1'", ((t_call - timedelta(days=8)).isoformat(),))
+        out = execute(self.rail, self.con, plan(self.con, t_call, budget_cents=240)[0], "", t_call)
+        self.assertEqual(out["status"], "handoff")                              # nobody runs the skill
+        self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
+                         ((t_call + timedelta(days=3)).isoformat(),))          # paid from PayPal's original email
+        self.assertEqual(resolve_attempts(self.con, t_call + timedelta(days=2)),
+                         {"paid": 0, "no_answer": 1, "not_placed": 0, "open": 1})
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 0, "no_answer": 0, "not_placed": 1, "open": 0})
+        self.assertEqual(p_pay(self.con, "D1", "voz"), (Decimal("0.25"), 20))   # not counted at all
+
+    def pending_call_inside_the_reminder_window(self):
+        # With a 14-day window a call 7 days after a reminder falls inside the reminder's window: until the skill
+        # confirms the call, a payment on day 9 cannot be given to either touch.
+        self.con.execute("UPDATE attempts SET ts = ? WHERE invoice_id = 'INV-1'", ((NOW - timedelta(days=10)).isoformat(),))
+        out = execute(self.rail, self.con, {"action": "voz", "invoice_id": "INV-1"}, "", NOW - timedelta(days=3))
+        self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
+                         ((NOW - timedelta(days=1)).isoformat(),))
+        self.assertEqual(resolve_attempts(self.con, NOW, 14), {"paid": 0, "no_answer": 0, "not_placed": 0, "open": 2})
+        return out["attempt_id"]
+
+    def outcomes(self):
+        return dict(self.con.execute("SELECT channel, outcome FROM attempts WHERE invoice_id = 'INV-1'"))
+
+    def test_b_a_pending_handoff_holds_the_window_then_a_placed_call_gets_the_payment(self):
+        confirm_handoff(self.con, self.pending_call_inside_the_reminder_window(), True, NOW)
+        self.assertEqual(resolve_attempts(self.con, NOW, 14), {"paid": 1, "no_answer": 1, "not_placed": 0, "open": 0})
+        self.assertEqual(self.outcomes(), {"email": "no_answer", "voz": "paid"})
+
+    def test_b_a_pending_handoff_holds_the_window_then_the_reminder_gets_it_if_not_placed(self):
+        confirm_handoff(self.con, self.pending_call_inside_the_reminder_window(), False, NOW)
+        self.assertEqual(resolve_attempts(self.con, NOW, 14), {"paid": 1, "no_answer": 0, "not_placed": 0, "open": 0})
+        self.assertEqual(self.outcomes(), {"email": "paid", "voz": "not_placed"})
+
+    def test_confirm_handoff_is_once_and_only_for_handoffs(self):
+        out = execute(self.rail, self.con, plan(self.con, NOW, budget_cents=240)[0], "", NOW)
+        confirm_handoff(self.con, out["attempt_id"], False, NOW)
+        self.assertEqual(self.con.execute("SELECT outcome FROM attempts WHERE id = ?", (out["attempt_id"],)).fetchone()[0],
+                         "not_placed")
+        with self.assertRaises(RailError):
+            confirm_handoff(self.con, out["attempt_id"], True, NOW)
+        email = self.con.execute("SELECT id FROM attempts WHERE channel = 'email' AND invoice_id = 'INV-1'").fetchone()[0]
+        with self.assertRaises(RailError):
+            confirm_handoff(self.con, email, True, NOW)
+        self.assertEqual(plan(self.con, NOW + timedelta(days=1), budget_cents=240)[0]["action"], "wait")  # cadence holds
+        self.assertEqual(p_pay(self.con, "D1", "voz"), (Decimal("0.25"), 20))
 
 
 class LearningTests(unittest.TestCase):
@@ -365,7 +505,7 @@ class LearningTests(unittest.TestCase):
                          ((NOW - timedelta(days=7)).isoformat(),))
         self.touch("INV-2", "D2", NOW - timedelta(days=8))
         self.touch("INV-3", "D3", NOW - timedelta(days=2))
-        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 1, "no_answer": 1, "open": 1})
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 1, "no_answer": 1, "not_placed": 0, "open": 1})
         got = dict(self.con.execute("SELECT invoice_id, outcome FROM attempts").fetchall())
         self.assertEqual(got, {"INV-1": "paid", "INV-2": "no_answer", "INV-3": None})
 
@@ -373,12 +513,12 @@ class LearningTests(unittest.TestCase):
         self.touch("INV-1", "D1", NOW - timedelta(days=20))
         self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
                          ((NOW - timedelta(days=10)).isoformat(),))
-        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 0, "no_answer": 1, "open": 0})
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 0, "no_answer": 1, "not_placed": 0, "open": 0})
 
     def test_a_newer_touch_closes_the_older_one(self):
         self.touch("INV-1", "D1", NOW - timedelta(days=3))
         self.touch("INV-1", "D1", NOW - timedelta(days=1))
-        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 0, "no_answer": 1, "open": 1})
+        self.assertEqual(resolve_attempts(self.con, NOW), {"paid": 0, "no_answer": 1, "not_placed": 0, "open": 1})
 
     def test_p_pay_learns_from_resolved_paypal_touches(self):
         for k in range(5):

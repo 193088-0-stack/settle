@@ -124,6 +124,13 @@ class WebhookRouteTests(unittest.TestCase):
         con = self.db()
         self.assertEqual((earned(con), status(con, "INV-0101"), self.events), ((0, 0), "open", []))
 
+    def test_an_invoice_that_is_not_ours_is_200_so_paypal_does_not_retry(self):
+        self.fake.invoice["detail"]["reference"] = "OTRA-REF"          # Ayanami's review of 6a3acd0, note 3
+        for _ in range(2):
+            r = self.post(EVENT)
+            self.assertEqual((r.status_code, r.json()["status"]), (200, "not_ours"))
+        self.assertEqual((earned(self.db()), self.events), ((0, 0), []))
+
     def test_pending_is_acknowledged_and_not_broadcast(self):
         self.fake.invoice["status"] = "PAYMENT_PENDING"
         r = self.post(EVENT)
