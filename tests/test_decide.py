@@ -335,6 +335,19 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-OTHER"})
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0)
 
+    def test_a_stored_draft_with_another_reference_is_not_sent(self):
+        # Same PayPal id, but PayPal says the invoice belongs to another Settle invoice: points_back is false
+        # by its reference half, so no GET-based settle and no POST.
+        invoice(self.con, "INV-1", "D1", 48000)
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
+                         (json.dumps({"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"}),))
+        self.fake.invoice["detail"]["reference"] = "INV-OTHER"
+        with self.assertRaisesRegex(RailError, "does not point back"):
+            execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
+        self.assertEqual([p for p in self.fake.paths() if p[0] == "POST" and "/invoicing/" in p[1]], [])
+        self.assertNotIn("paypal_sent", self.meta())
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0)
+
     def test_two_overlapping_runs_send_one_paypal_invoice(self):
         # Ayanami's review of 9f42d80 (1): a second --execute with the same plan runs while this one creates the
         # draft. Without a claim under the write lock both create and send: two invoices for one debt.
