@@ -241,7 +241,8 @@ UNCLAIM = "DELETE FROM attempts WHERE id = ? AND json_extract(metadata_json, '$.
 # touch of this invoice already holds the cadence (the lost send's own pending touch); if none does (the invoice was
 # sent outside Settle), it stays and holds the cadence, so no reminder follows a minute later.
 UNCLAIM_IF_HELD = UNCLAIM + (" AND EXISTS (SELECT 1 FROM attempts AS o WHERE o.invoice_id = attempts.invoice_id"
-                             " AND o.id != attempts.id)")
+                             " AND o.id != attempts.id AND json_extract(o.metadata_json, '$.rail') = 'paypal'"
+                             " AND json_extract(o.metadata_json, '$.action') = 'paypal_send')")
 
 
 def _after_error(con: sqlite3.Connection, inv_id: str, att_id: int, emailing: bool, e: Exception) -> None:

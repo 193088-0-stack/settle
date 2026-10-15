@@ -515,6 +515,21 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(plan(self.con, NOW + timedelta(minutes=1))[0]["action"], "wait")
         self.assertEqual(self._posts("/send", "/remind"), [])
 
+    def test_already_sent_with_only_an_unrelated_old_touch_holds_the_cadence(self):
+        # Ayanami's review of b642b39: _claim lets a send through only when every touch is 7 days old or more, so
+        # "another touch exists" is not "another touch holds the cadence". An old email from another path (the
+        # Resend skill, the seed) plus a draft sent outside Settle at an unknown time: no reminder a minute later.
+        invoice(self.con, "INV-1", "D1", 48000)
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
+                         (json.dumps({"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"}),))
+        self.con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents)"
+                         " VALUES (?, 'INV-1', 'D1', 'email', NULL, 1)", ((NOW - timedelta(days=30)).isoformat(),))
+        self.assertEqual(execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)["status"], "already_sent")
+        claims = self.con.execute("SELECT json_extract(metadata_json, '$.claim') FROM attempts ORDER BY id").fetchall()
+        self.assertEqual(claims, [(None,), ("pending",)])          # the old email, then this claim's pending touch
+        self.assertEqual(plan(self.con, NOW + timedelta(minutes=1))[0]["action"], "wait")
+        self.assertEqual(self._posts("/send", "/remind"), [])
+
     def test_no_answer_before_the_email_releases_the_touch(self):
         # Only the emailing POST holds the cadence. A GET without answer (still_awaited, or the reused draft's GET) is
         # a plain RailError; a draft whose creation got no answer never emailed anyone (an orphan draft at most):
