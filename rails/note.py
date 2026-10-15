@@ -33,6 +33,7 @@ import json
 import math
 import re
 import sqlite3
+import unicodedata
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
@@ -71,6 +72,8 @@ FIXED = {
 _LINK = re.compile(r"https?://|www\.|(?<![\w.+-])[\w.+-]+@[\w-]+\.\w"
                    r"|(?<![a-z0-9-])[a-z0-9-]+\.(?:com|net|org|io|mx|co|us|info|biz|link|ly|me|app|xyz)\b", re.I)
 _DOMAIN = re.compile(r"(?<![a-z0-9-])[a-z0-9-]+\.[a-z]{2,}", re.I)   # any other TLD (.shop, .tech, .store): note 2
+_BAD_CHAR = re.compile(r"[^\x20-\x7E\n\u00A0\u00A1\u00BF\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00FF"   # outside the facts:
+                       r"\u2013\u2014\u2018\u2019\u201C\u201D\u2026\u202F]")   # no invisible or look-alike chars
 _NUM = re.compile(r"\d+(?:[.,]\d+)*")
 THREATS = re.compile(
     r"\b(?:demand\w*|abogad\w*|jur[ií]dic\w*|legal\w*|bur[oó]|embarg\w*|polic[ií]a\w*|c[aá]rcel\w*|penal\w*|multa\w*"
@@ -189,7 +192,12 @@ def gate(text: str | None, f: dict, stop_reason: str | None = "end_turn") -> lis
         rest = _bounded(days).sub(" ", rest)                    # the days overdue count only as "<n> días"/"<n> days"
     for lit in sorted((x for x in {f["invoice_id"], f["debtor_name"], f["pyme_name"]} if x), key=len, reverse=True):
         rest = _bounded(lit).sub(" ", rest)                     # names and the id are facts: their digits and words
-    if _LINK.search(t) or _DOMAIN.search(rest):  # _LINK on the full text (a name with a link blocks the template);
+    t_norm = unicodedata.normalize("NFKC", "".join(c for c in t if unicodedata.category(c) != "Cf"))
+    m = _BAD_CHAR.search(rest)
+    if m:
+        why.append("char:U+%04X" % ord(m.group(0)))
+    if _LINK.search(t) or _LINK.search(t_norm) or _DOMAIN.search(rest):  # _LINK on the full text (a name with a
+        # link blocks the template), also without format chars and in NFKC (zero-width space, fullwidth dot);
         why.append("link_or_email")              # any other TLD only outside the facts (review of faf6a49, note 2)
     if any(p in rest.lower() for p in DISCLOSURE):
         why.append("second_disclosure")          # one disclosure only: this business's, verbatim

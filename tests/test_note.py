@@ -231,6 +231,32 @@ class AyanamiProbesTests(unittest.TestCase):
         for label, t in self.D:
             self.assertEqual(gate(t, F), ["link_or_email"], label)
 
+    def test_invisible_or_look_alike_chars_never_pass(self):
+        # Ayanami's review of 75ed48d, block (2), groups J, L and M: a format char, a homoglyph or a compatibility
+        # form slipped past every list and the link check. Written with chr() so this file carries none of them.
+        zw, shy, iso, pdi, cyr_e, cyr_a = chr(0x200B), chr(0xAD), chr(0x2066), chr(0x2069), chr(0x435), chr(0x430)
+        wide = lambda s: "".join(chr(ord(c) + 0xFEE0) for c in s)                     # noqa: E731 fullwidth forms
+        es = ["de" + zw + "manda", "de" + shy + "manda", "d" + cyr_e + "manda", "ju" + iso + "icio" + pdi,
+              wide("demanda"), wide("ma") + "ñ" + wide("ana"), "evil" + zw + ".com", "evil" + shy + ".com",
+              "evil" + chr(0xFF0E) + "com", "evil" + chr(0x2024) + "com", "evil" + chr(0x3002) + "com", wide("evil") + ".com",
+              "ht" + zw + "tps://evil" + zw + ".example", "pagos" + zw + "@evil" + zw + ".mx", chr(0xBD), chr(0x2153), chr(0xB2)]
+        en = ["l" + cyr_a + "wsuit", chr(0xFB01) + "nal notice"]
+        for w in es:
+            t = GOOD.replace("de PayPal.", f"de PayPal {w}.")
+            self.assertNotEqual(gate(t, F), [], ascii(w))
+        for w in en:
+            t = GOOD_EN.replace("is still open", f"is still open {w}")
+            self.assertNotEqual(gate(t, F_EN), [], ascii(w))
+
+    def test_a_name_with_a_hidden_link_blocks_the_template(self):
+        for name in ("Pague en evil" + chr(0x200B) + ".com SA", "Pague en evil" + chr(0xFF0E) + "com SA"):
+            f = facts("INV-0101", 1000, name, "Acme", "es-MX")
+            self.assertIn("link_or_email", gate(template(f), f), ascii(name))
+        for name in ("Müller & Söhne GmbH", "O’Brien Ltd.", "Ñandú S. de R.L. de C.V.", "株式会社サンプル"):
+            for lang in ("es-MX", "en-US"):                                           # facts may carry any char
+                f = facts("INV-0101", 48050, name, "Acme", lang, days_overdue=43)
+                self.assertEqual(gate(template(f), f), [], (name, lang))
+
     def test_gate_is_linear_on_long_drafts(self):
         # The unanchored email and TLD branches of _LINK were quadratic: ~1 s on 16,000 characters (note 1).
         # Linear here is ~0.07 s on 24,000 characters (measured 2026-10-14); quadratic would be ~2.6 s or more.
