@@ -2,6 +2,7 @@
 Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import json
+import re
 from decimal import Decimal
 import sqlite3
 import sys
@@ -274,6 +275,41 @@ class ExecuteTests(unittest.TestCase):
         creates = [p for p in self.fake.paths() if p == ("POST", "/v2/invoicing/invoices")]
         self.assertEqual(len(creates), 1)
         self.assertTrue(self.meta()["paypal_sent"])
+
+    def test_two_overlapping_runs_send_one_paypal_invoice(self):
+        # Ayanami's review of 9f42d80 (1): a second --execute with the same plan runs while this one creates the
+        # draft. Without a claim under the write lock both create and send: two invoices for one debt.
+        invoice(self.con, "INV-1", "D1", 48000)
+        d = plan(self.con, NOW)[0]
+        rival_fake = awaiting(FakePayPal())
+        real = self.fake.__call__
+
+        def rival_runs_during_create(method, url, headers, body):
+            if url.endswith("/v2/invoicing/invoices") and not getattr(rival_runs_during_create, "done", False):
+                rival_runs_during_create.done = True
+                with self.assertRaises(RailError):
+                    execute(PayPalRail("cid", "secret", transport=rival_fake), self.con, dict(d), NOTE, NOW)
+            return real(method, url, headers, body)
+        execute(PayPalRail("cid", "secret", transport=rival_runs_during_create), self.con, d, NOTE, NOW)
+        posts = [p for f in (self.fake, rival_fake) for p in f.paths() if p[0] == "POST" and "/invoicing/" in p[1]]
+        self.assertEqual(posts, [("POST", "/v2/invoicing/invoices"),
+                                 ("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/send")])
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+
+    def test_a_send_claim_left_by_a_dead_run_stops_then_expires(self):
+        invoice(self.con, "INV-1", "D1", 48000)
+        d = plan(self.con, NOW)[0]
+        for age, stops in ((timedelta(minutes=1), True), (decide.SEND_CLAIM_TTL + timedelta(minutes=1), False)):
+            at = (datetime.now(timezone.utc) - age).isoformat()
+            self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
+                             (json.dumps({"paypal_sending": at}),))
+            if stops:
+                with self.assertRaisesRegex(RailError, "another run claimed this send at " + re.escape(at)):
+                    execute(self.rail, self.con, d, NOTE, NOW)
+                self.assertEqual(self.fake.calls, [])
+            else:
+                self.assertEqual(execute(self.rail, self.con, d, NOTE, NOW)["status"], "done")
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
 
     def test_remind_calls_remind_once(self):
         invoice(self.con, "INV-1", "D1", 48000, sent=True)
