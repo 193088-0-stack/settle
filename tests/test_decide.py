@@ -342,6 +342,26 @@ class ExecuteTests(unittest.TestCase):
             decide._claim(self.con, "INV-1", "paypal_send", NOW)
         self.assertNotIn("paypal_claim", self.meta())
 
+    def test_a_failed_reminder_releases_the_claim(self):
+        # PayPal answers 500 to /remind, or no longer awaits payment: the claim must go with the error, or the next
+        # run (a retry, or paypal-sync's turn) is stopped for SEND_CLAIM_TTL by a run that is not alive.
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        d = plan(self.con, NOW)[0]
+        real = self.fake.__call__
+
+        def flaky(method, url, headers, body):
+            return (500, b"{}") if url.endswith("/remind") else real(method, url, headers, body)
+        with self.assertRaisesRegex(RailError, "HTTP 500"):
+            execute(PayPalRail("cid", "secret", transport=flaky), self.con, dict(d), NOTE, NOW)
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+        self.fake.invoice["status"] = "PAID"
+        with self.assertRaises(NotAwaiting):
+            execute(self.rail, self.con, dict(d), NOTE, NOW)
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 0)
+        self.fake.invoice["status"] = "SENT"
+        self.assertEqual(execute(self.rail, self.con, dict(d), NOTE, NOW)["status"], "done")   # a retry goes through
+
     def test_remind_calls_remind_once(self):
         invoice(self.con, "INV-1", "D1", 48000, sent=True)
         d = plan(self.con, NOW)[0]
