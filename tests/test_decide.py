@@ -7,6 +7,7 @@ from decimal import Decimal
 import sqlite3
 import sys
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -361,6 +362,71 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 0)
         self.fake.invoice["status"] = "SENT"
         self.assertEqual(execute(self.rail, self.con, dict(d), NOTE, NOW)["status"], "done")   # a retry goes through
+
+    def _last_write_fails(self):
+        # Hole 3a (R1, measured by R2): the POST went out, then the write that records the touch fails ("database is
+        # locked", or the run dies). Only the writes that touch attempts fail here; the claim and the draft id don't.
+        real = decide._write
+
+        def write(con, *stmts):
+            if any(" attempts " in sql and not sql.startswith("DELETE") for sql, _ in stmts):
+                raise sqlite3.OperationalError("database is locked")
+            return real(con, *stmts)
+        return mock.patch.object(decide, "_write", write)
+
+    def _age_the_claim(self):
+        old = (datetime.now(timezone.utc) - decide.SEND_CLAIM_TTL - timedelta(minutes=1)).isoformat()
+        self.con.execute("UPDATE invoices SET metadata_json = json_set(metadata_json, '$.paypal_claim', ?)"
+                         " WHERE id = 'INV-1'", (old,))
+
+    def test_a_reminder_whose_last_write_failed_is_not_sent_again(self):
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        d = plan(self.con, NOW)[0]
+        with self._last_write_fails(), self.assertRaises(sqlite3.OperationalError):
+            execute(self.rail, self.con, dict(d), NOTE, NOW)
+        self._age_the_claim()                                       # past SEND_CLAIM_TTL: the claim no longer stops
+        with self.assertRaisesRegex(RailError, "cadence"):
+            execute(self.rail, self.con, dict(d), NOTE, NOW + timedelta(hours=1))
+        self.assertEqual(plan(self.con, NOW + timedelta(hours=1))[0]["action"], "wait")
+        self.assertEqual(len([p for p in self.fake.paths() if p[1].endswith("/remind")]), 1)
+        # Whether that email went out is unknown to Settle: never credited, and P_pay(email) does not learn from it.
+        self.assertEqual(resolve_attempts(self.con, NOW + timedelta(days=8)),
+                         {"paid": 0, "no_answer": 0, "not_placed": 1, "open": 0})
+        self.assertEqual(p_pay(self.con, "D1", "email"), (None, 0))
+
+    def test_a_send_whose_last_write_failed_is_not_sent_again(self):
+        invoice(self.con, "INV-1", "D1", 48000)
+        d = plan(self.con, NOW)[0]
+        with self._last_write_fails(), self.assertRaises(sqlite3.OperationalError):
+            execute(self.rail, self.con, dict(d), NOTE, NOW)
+        self._age_the_claim()
+        with self.assertRaisesRegex(RailError, "cadence"):
+            execute(self.rail, self.con, dict(d), NOTE, NOW + timedelta(hours=1))
+        self.assertEqual(len([p for p in self.fake.paths() if p[1].endswith("/send")]), 1)
+
+    def test_a_pending_touch_left_by_a_dead_run_holds_the_cadence_and_is_never_credited(self):
+        # A run died after claiming: the POST may or may not have gone out, so the pending row is not dropped when
+        # SEND_CLAIM_TTL passes (that would send twice when it did go out); it holds the cadence and ends not_placed.
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        d = plan(self.con, NOW)[0]
+        self.con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, cost_cents, metadata_json) VALUES"
+                         " (?, 'INV-1', 'D1', 'email', 0, '{\"rail\": \"paypal\", \"action\": \"paypal_remind\","
+                         " \"claim\": \"pending\"}')", ((NOW - timedelta(hours=1)).isoformat(),))
+        with self.assertRaisesRegex(RailError, "cadence"):
+            execute(self.rail, self.con, dict(d), NOTE, NOW)
+        self.assertEqual(self.fake.calls, [])
+        self.con.execute("INSERT INTO ledger (ts, kind, concept, amount_cents) VALUES (?, 'earn', 'recovery_INV-1', 48000)",
+                         ((NOW + timedelta(days=1)).isoformat(),))
+        self.assertEqual(resolve_attempts(self.con, NOW + timedelta(days=3))["open"], 1)
+        self.assertEqual(resolve_attempts(self.con, NOW + timedelta(days=7)),
+                         {"paid": 0, "no_answer": 0, "not_placed": 1, "open": 0})
+        self.assertEqual(p_pay(self.con, "D1", "email"), (None, 0))
+
+    def test_a_touch_whose_last_write_succeeds_is_no_longer_pending(self):
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
+        self.assertEqual(self.con.execute("SELECT metadata_json FROM attempts").fetchall(),
+                         [(json.dumps({"rail": "paypal", "action": "paypal_remind"}),)])
 
     def test_remind_calls_remind_once(self):
         invoice(self.con, "INV-1", "D1", 48000, sent=True)

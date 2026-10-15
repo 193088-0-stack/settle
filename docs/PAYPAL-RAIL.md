@@ -77,14 +77,22 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
 - **Loss avoided:** a paid touch with EV < 0 is refused and listed with its expected loss.
 - **Cadence:** one touch per invoice per 7 days (this repo's policy, not a PayPal rule), in `plan` and again in
   `execute`, under SQLite's write lock (`BEGIN IMMEDIATE`) so two overlapping `--execute` runs touch an invoice once:
-  an sms/voz handoff re-reads the touches right before its INSERT; a send or reminder first claims the invoice
-  (`paypal_claim` in its metadata) and only then calls PayPal (Ayanami's review of 9f42d80, (1)). A claim is released
-  with the attempt row or on a failed call; one left by a run that died stops other runs for 15 minutes, with its
-  time in the error, and is then replaced (a stored draft is reused; a draft created but not stored stays unsent in
-  PayPal). Measured with threads and a fake PayPal, not with two real processes. Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
+  an sms/voz handoff re-reads the touches and any live `paypal_claim` right before its INSERT; a send or reminder
+  first claims the invoice (`paypal_claim` in its metadata) and, in the same transaction, writes its touch as
+  pending (`claim: pending`), and only then calls PayPal (Ayanami's review of 9f42d80, (1)). A failed call deletes
+  the pending touch and releases the claim; a good one marks the touch real and releases the claim. A claim left by a
+  run that died stops other runs for 15 minutes, with its time in the error, and is then replaced (a stored draft is
+  reused; a draft created but not stored stays unsent in PayPal). Its pending touch is not: Settle cannot tell
+  whether that POST went out, so the touch holds the 7-day cadence (no second email when the write after a good POST
+  fails, hole 3a) and is never credited (`not_placed` once its window passes). The price: a run that dies before its
+  POST delays that invoice's next touch by 7 days. Limit: if that was a send whose POST went out, `paypal_sent` stays
+  unset, so after the cadence `plan` offers the send again on an invoice PayPal already has as SENT (what PayPal
+  answers to that is not measured), and `paypal-sync` skips it. Measured with threads and a fake PayPal, and with two
+  OS processes in the review rounds (tools outside the repo). Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
   re-runs on fresh debtor data before every PayPal call. A draft left by a failed send is reused, never duplicated.
 - **Learning:** `resolve_attempts` labels PayPal touches and confirmed handoffs `paid` / `no_answer` by last-touch
-  attribution with a fixed 7-day window; `P_pay` counts resolved attempts only, never `not_placed`.
+  attribution with a fixed 7-day window; `P_pay` counts resolved attempts only, never `not_placed`. A PayPal touch
+  still pending (its run never recorded the POST) is treated like an unconfirmed handoff.
   `scripts/paypal-sync.py` runs it after booking. Limit: a payment is booked when the webhook or the sync sees it, not
   at PayPal's payment time (Ayanami's note 2; `payment_date` in the spec has no time of day); `--execute` syncs first,
   so the lag is at most one run.

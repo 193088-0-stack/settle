@@ -88,7 +88,10 @@ def _meta(raw) -> dict:
 
 
 def _real(meta: dict) -> bool:
-    """False only for a handoff its skill has not confirmed as placed (pending, legacy without the key, or not_done)."""
+    """False for a handoff its skill has not confirmed as placed (pending, legacy without the key, or not_done), and
+    for a PayPal touch still pending: claimed, but its run never recorded that the POST went out (hole 3a)."""
+    if meta.get("claim") == "pending":
+        return False
     return meta.get("rail") != "handoff" or meta.get("handoff") == "done"
 
 
@@ -233,18 +236,22 @@ def record(con: sqlite3.Connection, decisions: list[dict], now: datetime) -> int
 
 
 RELEASE = "UPDATE invoices SET metadata_json = json_remove(metadata_json, '$.paypal_claim') WHERE id = ?"
+UNCLAIM = "DELETE FROM attempts WHERE id = ? AND json_extract(metadata_json, '$.claim') = 'pending'"
 
 
-def _claim(con: sqlite3.Connection, inv_id: str, a: str, when: datetime) -> dict:
+def _claim(con: sqlite3.Connection, inv_id: str, a: str, when: datetime) -> tuple[dict, int]:
     """Claim a PayPal send or reminder under the write lock, before any POST, so two overlapping runs never send two
     invoices for one debt, nor two reminders (Ayanami's review of 9f42d80, (1)). paypal_sent and the cadence are read
-    again here. Returns the fresh metadata without the claim. A claim younger than SEND_CLAIM_TTL stops the other run;
-    an older one is taken as left by a run that died, and is replaced: a draft already stored is reused, one created
-    but not stored stays an unsent draft in PayPal."""
+    again here. Returns the fresh metadata without the claim, and the id of the touch, written here as pending (hole
+    3a, R1/R2): if the write after a good POST fails, the touch already holds the cadence, so no second POST goes out
+    when the claim expires. A pending touch is never credited (_real). A claim younger than SEND_CLAIM_TTL stops the
+    other run; an older one is taken as left by a run that died, and is replaced: a draft already stored is reused,
+    one created but not stored stays an unsent draft in PayPal."""
     at = datetime.now(timezone.utc)
     _tx(con)
     try:
-        meta = _meta(con.execute("SELECT metadata_json FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0])
+        raw, debtor_id = con.execute("SELECT metadata_json, debtor_id FROM invoices WHERE id = ?", (inv_id,)).fetchone()
+        meta = _meta(raw)
         if a == "paypal_send" and meta.get("paypal_sent"):
             raise RailError("already sent on PayPal: plan is stale")
         last = [_parse(s) for (s,) in con.execute("SELECT ts FROM attempts WHERE invoice_id = ?", (inv_id,))]
@@ -255,12 +262,16 @@ def _claim(con: sqlite3.Connection, inv_id: str, a: str, when: datetime) -> dict
             raise RailError(f"another run claimed this invoice at {claim}: plan is stale")
         meta["paypal_claim"] = at.isoformat()
         con.execute("UPDATE invoices SET metadata_json = ? WHERE id = ?", (json.dumps(meta), inv_id))
+        att_id = con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents,"
+                             " metadata_json) VALUES (?, ?, ?, 'email', NULL, 0, ?)",
+                             (when.isoformat(), inv_id, debtor_id,
+                              json.dumps({"rail": "paypal", "action": a, "claim": "pending"}))).lastrowid
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
         raise
     del meta["paypal_claim"]
-    return meta
+    return meta, att_id
 
 
 def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: datetime) -> dict:
@@ -314,7 +325,7 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
                 "attempt_id": att_id}
     writes = []
     if a == "paypal_send":
-        meta = _claim(con, inv_id, a, when)
+        meta, att_id = _claim(con, inv_id, a, when)
         try:
             if not meta.get("paypal_invoice_id"):        # a draft left by a failed send is reused, never duplicated
                 meta["paypal_invoice_id"] = rail.create_draft({"id": inv_id, "amount_cents": amount}, debtor, note)
@@ -322,7 +333,7 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
                              " WHERE id = ?", (meta["paypal_invoice_id"], inv_id)))      # keeps the claim
             sent = rail.send(meta["paypal_invoice_id"], debtor, note)
         except Exception:
-            _write(con, (RELEASE, (inv_id,)))
+            _write(con, (RELEASE, (inv_id,)), (UNCLAIM, (att_id,)))      # no email went out: no touch
             raise
         meta["paypal_sent"] = True                   # the write below stores meta without the claim: released
         writes.append(("UPDATE invoices SET metadata_json = ?, pay_link_url = ? WHERE id = ?",
@@ -331,19 +342,18 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
         if not meta.get("paypal_sent"):
             raise RailError("not sent on PayPal yet: plan is stale")
         qa(debtor, note)                                          # local gate first: a blocked debtor costs no call
-        meta = _claim(con, inv_id, a, when)
+        meta, att_id = _claim(con, inv_id, a, when)
         try:
             still_awaited(rail, meta["paypal_invoice_id"], inv_id)    # never remind a paid or cancelled invoice
             rail.remind(meta["paypal_invoice_id"], debtor, note)
         except Exception:
-            _write(con, (RELEASE, (inv_id,)))
+            _write(con, (RELEASE, (inv_id,)), (UNCLAIM, (att_id,)))
             raise
         writes.append((RELEASE, (inv_id,)))
     else:
         raise RailError(f"unknown action {a}")
-    writes.append(("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents, metadata_json)"
-                   " VALUES (?, ?, ?, 'email', NULL, 0, ?)",
-                   (now.isoformat(), inv_id, debtor_id, json.dumps({"rail": "paypal", "action": a}))))
+    writes.append(("UPDATE attempts SET metadata_json = ? WHERE id = ?",       # the POST went out: a real touch
+                   (json.dumps({"rail": "paypal", "action": a}), att_id)))
     _write(con, *writes)
     return {"status": "done", "action": a, "paypal_invoice_id": meta["paypal_invoice_id"]}
 
