@@ -263,6 +263,9 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
         still_awaited(rail, meta["paypal_invoice_id"], inv_id)    # never call about a paid or cancelled invoice
         _tx(con)
         try:
+            last = [_parse(s) for (s,) in con.execute("SELECT ts FROM attempts WHERE invoice_id = ?", (inv_id,))]
+            if last and when - max(last) < timedelta(days=REMIND_EVERY_DAYS):   # re-check under the write lock
+                raise RailError("touched inside the cadence window: plan is stale")
             att_id = con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents,"
                                  " metadata_json) VALUES (?, ?, ?, ?, NULL, ?, ?)",
                                  (now.isoformat(), inv_id, debtor_id, a, COST_CENTS[a],

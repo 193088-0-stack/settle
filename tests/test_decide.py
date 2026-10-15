@@ -360,6 +360,22 @@ class HandoffTests(unittest.TestCase):
             execute(self.rail, self.con, d, "", NOW)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 0)
 
+    def test_two_overlapping_runs_hand_off_one_call(self):
+        # Ayanami's review of 9f42d80 (1): a second --execute with the same plan touches the invoice while this run
+        # waits on PayPal's GET; the cadence must be checked again under the write lock.
+        d = plan(self.con, NOW, budget_cents=120)[0]
+        real = self.fake.__call__
+
+        def rival_runs_during_get(method, url, headers, body):
+            if method == "GET" and not getattr(rival_runs_during_get, "done", False):
+                rival_runs_during_get.done = True
+                rival = PayPalRail("cid", "secret", transport=awaiting(FakePayPal()))
+                self.assertEqual(execute(rival, self.con, dict(d), "", NOW)["status"], "handoff")
+            return real(method, url, headers, body)
+        with self.assertRaises(RailError):
+            execute(PayPalRail("cid", "secret", transport=rival_runs_during_get), self.con, d, "", NOW)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 1)
+
 
 STATES = ["DRAFT", "SENT", "SCHEDULED", "PAID", "MARKED_AS_PAID", "CANCELLED", "REFUNDED", "PARTIALLY_PAID",
           "PARTIALLY_REFUNDED", "MARKED_AS_REFUNDED", "UNPAID", "PAYMENT_PENDING", "AUTO_CANCELLED", "PAID_EXTERNAL",
