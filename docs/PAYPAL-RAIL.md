@@ -76,7 +76,12 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
 - **No data, no spend:** a paid touch needs at least 5 resolved attempts on that channel for that debtor.
 - **Loss avoided:** a paid touch with EV < 0 is refused and listed with its expected loss.
 - **Cadence:** one touch per invoice per 7 days (this repo's policy, not a PayPal rule), in `plan` and again in
-  `execute`. Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
+  `execute`, under SQLite's write lock (`BEGIN IMMEDIATE`) so two overlapping `--execute` runs touch an invoice once:
+  an sms/voz handoff re-reads the touches right before its INSERT; a send or reminder first claims the invoice
+  (`paypal_claim` in its metadata) and only then calls PayPal (Ayanami's review of 9f42d80, (1)). A claim is released
+  with the attempt row or on a failed call; one left by a run that died stops other runs for 15 minutes, with its
+  time in the error, and is then replaced (a stored draft is reused; a draft created but not stored stays unsent in
+  PayPal). Measured with threads and a fake PayPal, not with two real processes. Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
   re-runs on fresh debtor data before every PayPal call. A draft left by a failed send is reused, never duplicated.
 - **Learning:** `resolve_attempts` labels PayPal touches and confirmed handoffs `paid` / `no_answer` by last-touch
   attribution with a fixed 7-day window; `P_pay` counts resolved attempts only, never `not_placed`.
