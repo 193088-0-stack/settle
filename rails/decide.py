@@ -298,6 +298,10 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
             last = [_parse(s) for (s,) in con.execute("SELECT ts FROM attempts WHERE invoice_id = ?", (inv_id,))]
             if last and when - max(last) < timedelta(days=REMIND_EVERY_DAYS):   # re-check under the write lock
                 raise RailError("touched inside the cadence window: plan is stale")
+            claim = _meta(con.execute("SELECT metadata_json FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0]
+                          ).get("paypal_claim")     # a PayPal send or reminder in flight is a touch too
+            if claim and datetime.now(timezone.utc) - _parse(claim) < SEND_CLAIM_TTL:
+                raise RailError(f"another run claimed this invoice at {claim}: plan is stale")
             att_id = con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents,"
                                  " metadata_json) VALUES (?, ?, ?, ?, NULL, ?, ?)",
                                  (now.isoformat(), inv_id, debtor_id, a, COST_CENTS[a],

@@ -463,6 +463,25 @@ class HandoffTests(unittest.TestCase):
             execute(PayPalRail("cid", "secret", transport=rival_runs_during_get), self.con, d, "", NOW)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 1)
 
+    def test_a_paypal_touch_in_flight_stops_the_handoff(self):
+        # Ayanami's cross race (review of R2): a reminder (or a send) has claimed the invoice and waits on PayPal; its
+        # touch is not in attempts yet, so only its claim tells a call or an sms that the invoice is being touched.
+        d = plan(self.con, NOW, budget_cents=120)[0]
+        self.assertEqual(d["action"], "voz")
+        base = {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True}
+        for age, stops in ((timedelta(minutes=1), True), (decide.SEND_CLAIM_TTL + timedelta(minutes=1), False)):
+            at = (datetime.now(timezone.utc) - age).isoformat()
+            self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
+                             (json.dumps({**base, "paypal_claim": at}),))
+            if stops:
+                for action in ("voz", "sms"):
+                    with self.assertRaisesRegex(RailError, "another run claimed this invoice at " + re.escape(at)):
+                        execute(self.rail, self.con, dict(d, action=action), "", NOW)
+                self.assertEqual(
+                    self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 0)
+            else:                                        # a claim older than SEND_CLAIM_TTL was left by a dead run
+                self.assertEqual(execute(self.rail, self.con, dict(d), "", NOW)["status"], "handoff")
+
 
 STATES = ["DRAFT", "SENT", "SCHEDULED", "PAID", "MARKED_AS_PAID", "CANCELLED", "REFUNDED", "PARTIALLY_PAID",
           "PARTIALLY_REFUNDED", "MARKED_AS_REFUNDED", "UNPAID", "PAYMENT_PENDING", "AUTO_CANCELLED", "PAID_EXTERNAL",
