@@ -58,13 +58,15 @@ FIXED = {
            "opt_out": "Para no recibir más mensajes, responda STOP.",
            "body": "Hola, {debtor}. {disclosure} Su factura {inv} por {amount} sigue abierta y puede pagarla desde esta "
                    "factura de PayPal. {opt_out}",
-           "days": ("{n} días", "{n} día"),          # plural, singular (n == 1)
+           "amount": "Su factura {inv} por {amount}",   # the only frame where the amount counts as a fact
+           "days": ("lleva {n} días vencida", "lleva {n} día vencida"),   # plural, singular (n == 1): the only frame
            "lang": "Spanish (Mexico), formal usted"},
     "en": {"disclosure": "I am an AI assistant for {pyme}.",
            "opt_out": "If you prefer not to receive more messages, reply STOP.",
            "body": "Hello, {debtor}. {disclosure} Your invoice {inv} for {amount} is still open and you can pay it from "
                    "this PayPal invoice. {opt_out}",
-           "days": ("{n} days", "{n} day"),
+           "amount": "Your invoice {inv} for {amount}",
+           "days": ("is {n} days overdue", "is {n} day overdue"),
            "lang": "English"},
 }
 # Every pattern that can start at many places is anchored to the start of its run ((?<!...)), so a long draft is
@@ -171,25 +173,28 @@ def gate(text: str | None, f: dict, stop_reason: str | None = "end_turn") -> lis
         return why + ["empty"]
     fx = FIXED[f["lang"]]
     disclosure, opt_out = fx["disclosure"].format(pyme=f["pyme_name"]), fx["opt_out"]
-    amounts = [a for a in sorted((f"${x} USD" for x in amount_forms(f["amount_cents"])), key=len, reverse=True)
-               if _bounded(a).search(t)]
+    # A fact counts only in its own frame, once ("Su factura {inv} por {amount}", "lleva {n} días vencida"): the same
+    # digits in another role (a deadline, a charge, a bonus) fall to number_not_in_facts (review of 75ed48d, block 1).
+    frame = next((p for p in (_bounded(fx["amount"].format(inv=f["invoice_id"], amount=f"${x} USD"))
+                              for x in sorted(amount_forms(f["amount_cents"]), key=len, reverse=True)) if p.search(t)),
+                 None)
     if len(t) > MAX_CHARS:
         why.append("too_long")
     if disclosure not in t:                      # verbatim, with this business's name
         why.append("disclosure_missing")
     if not t.endswith(opt_out):                  # verbatim, and the last sentence
         why.append("opt_out_text_missing")
-    if not amounts:                              # "$<amount> USD", in one of amount_forms
+    if not frame:                                # "$<amount> USD", in one of amount_forms, inside its frame
         why.append("amount_missing")
     if f["invoice_id"].lower() not in t.lower():
         why.append("invoice_id_missing")
     # Take out the required sentences and the facts; what is left must be plain words.
     rest = t.replace(disclosure, " ").replace(opt_out, " ")
-    for a in amounts:
-        rest = _bounded(a).sub(" ", rest)
+    if frame:
+        rest = frame.sub(" ", rest, count=1)
     days = days_text(f)
     if days:
-        rest = _bounded(days).sub(" ", rest)                    # the days overdue count only as "<n> días"/"<n> days"
+        rest = _bounded(days).sub(" ", rest, count=1)           # the days overdue count only in their frame
     for lit in sorted((x for x in {f["invoice_id"], f["debtor_name"], f["pyme_name"]} if x), key=len, reverse=True):
         rest = _bounded(lit).sub(" ", rest)                     # names and the id are facts: their digits and words
     t_norm = unicodedata.normalize("NFKC", "".join(c for c in t if unicodedata.category(c) != "Cf"))
@@ -218,11 +223,13 @@ def gate(text: str | None, f: dict, stop_reason: str | None = "end_turn") -> lis
 def request_body(f: dict) -> dict:
     t = FIXED[f["lang"]]
     days = days_text(f)
-    days_rule = f"If you mention the days overdue, write exactly \"{days}\". " if days else ""
+    days_rule = (f"If you mention the days overdue, write exactly \"{days}\" (the only place for that number). "
+                 if days else "")
     system = (f"You write the note printed on a PayPal invoice for an overdue business invoice. Output only the note, "
               f"in {t['lang']}, at most 3 short sentences and 400 characters, polite and plain. It must contain the "
-              f"sentence \"{t['disclosure'].format(pyme=f['pyme_name'])}\" verbatim, the invoice id and the amount "
-              f"exactly as written in the facts, and it must end with the sentence \"{t['opt_out']}\" verbatim. "
+              f"sentence \"{t['disclosure'].format(pyme=f['pyme_name'])}\" verbatim, the words "
+              f"\"{t['amount'].format(inv=f['invoice_id'], amount=f['amount'])}\" verbatim (the only place for the "
+              f"amount), and it must end with the sentence \"{t['opt_out']}\" verbatim. "
               f"{days_rule}Do not write any other number (in digits or in words), date, deadline, weekday, link, email "
               f"address or phone number: PayPal adds the pay button itself. No threats, no legal, collection or "
               f"credit-bureau mentions, no fees, discounts, offers or promises. "

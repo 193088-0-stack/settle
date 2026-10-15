@@ -187,7 +187,7 @@ class AyanamiProbesTests(unittest.TestCase):
         for t, f, word in ((GOOD.replace("lleva 43 días vencida", "es una de tres facturas abiertas"), F, "tres"),
                            (GOOD_EN.replace("is still open", "is one of two open invoices"), F_EN, "one"),
                            (GOOD.replace("Su factura", "Por segunda vez, su factura"), F, "segunda"),
-                           (GOOD.replace("Su factura", "Su once factura"), F, "once")):
+                           (GOOD.replace("puede pagarla", "puede pagarla en once"), F, "once")):  # frame kept
             self.assertEqual(gate(t, f), [f"number_word:{word}"], t)
         self.assertEqual(gate(GOOD_EN.replace("is still open", "is still open once again"), F_EN), [])  # en: "once"
 
@@ -206,7 +206,7 @@ class AyanamiProbesTests(unittest.TestCase):
         self.assertEqual(gate(GOOD.replace("43 días", "1 día"), f1), [])
         f_en = facts("INV-0101", 48050, "Padilla SA", "Acme", "en-US", days_overdue=43)
         self.assertEqual(gate(GOOD_EN.replace("is still open", "is 43 days overdue"), f_en), [])
-        self.assertIn('write exactly "43 días"', request_body(F)["system"])
+        self.assertIn('write exactly "lleva 43 días vencida"', request_body(F)["system"])
 
     def test_required_sentences_verbatim(self):
         self.assertEqual(gate(GOOD.replace(" por $480.50 USD", ""), F), ["amount_missing"])
@@ -230,6 +230,26 @@ class AyanamiProbesTests(unittest.TestCase):
     def test_any_tld_outside_the_facts(self):
         for label, t in self.D:
             self.assertEqual(gate(t, F), ["link_or_email"], label)
+
+    def test_a_fact_counts_only_in_its_own_frame(self):
+        # Ayanami's review of 75ed48d, block (1), group F: the digits of a fact reused as a deadline, a charge or a bonus.
+        f_en = facts("INV-0101", 48050, "Padilla SA", "Acme", "en-US", days_overdue=43)
+        en = GOOD_EN.replace("is still open", "is 43 days overdue")
+        for t, f in ((GOOD.replace("lleva 43 días vencida", "debe pagarse dentro de 43 días"), F),
+                     (GOOD.replace("lleva 43 días vencida", "debe pagarse en 43 días"), F),
+                     (GOOD.replace("lleva 43 días vencida", "tiene 43 días para pagarla"), F),
+                     (en.replace("is 43 days overdue", "is open and you have 43 days to pay it"), f_en),
+                     (en.replace("is 43 days overdue", "must be paid within 43 days"), f_en),
+                     (GOOD.replace("de PayPal.", "de PayPal; si no la paga, se le cobrarán $480.50 USD adicionales."), F),
+                     (en.replace("this PayPal invoice.", "this PayPal invoice, or you will be charged an additional"
+                                 " $480.50 USD."), f_en),
+                     (GOOD.replace("de PayPal.", "de PayPal; si paga, le bonificamos $480.50 USD."), F),
+                     (GOOD.replace("Su factura", "Su factura INV-0101 por $480.50 USD. Su factura"), F),   # frame twice
+                     (GOOD.replace("lleva 43 días vencida", "lleva 43 días vencida, 43 días"), F)):
+            self.assertNotEqual(gate(t, f), [], t)
+            self.assertTrue(any(w.startswith("number_not_in_facts:") for w in gate(t, f)), (t, gate(t, f)))
+        self.assertEqual((gate(GOOD, F), gate(en, f_en)), ([], []))                  # the frames themselves pass
+        self.assertIn('"Su factura INV-0101 por $480.50 USD" verbatim', request_body(F)["system"])
 
     def test_invisible_or_look_alike_chars_never_pass(self):
         # Ayanami's review of 75ed48d, block (2), groups J, L and M: a format char, a homoglyph or a compatibility
