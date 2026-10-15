@@ -277,6 +277,12 @@ class AyanamiProbesTests(unittest.TestCase):
                 f = facts("INV-0101", 48050, name, "Acme", lang, days_overdue=43)
                 self.assertEqual(gate(template(f), f), [], (name, lang))
 
+    def test_a_combining_mark_in_a_name_does_not_hide_a_link(self):
+        # Ayanami's verification of R1 (hueco 1): "evil.co" + U+0301 + "m" composes to "evil.cóm" in NFKC, so only the
+        # _LINK check on the raw text sees the ".co" TLD. Written with chr() so this file carries no combining mark.
+        f = facts("INV-0101", 1000, "Pagos evil.co" + chr(0x301) + "m", "Acme", "es-MX")
+        self.assertIn("link_or_email", gate(template(f), f))
+
     def test_gate_is_linear_on_long_drafts(self):
         # The unanchored email and TLD branches of _LINK were quadratic: ~1 s on 16,000 characters (note 1).
         # Linear here is ~0.07 s on 24,000 characters (measured 2026-10-14); quadratic would be ~2.6 s or more.
