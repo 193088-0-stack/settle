@@ -283,6 +283,16 @@ class AyanamiProbesTests(unittest.TestCase):
         f = facts("INV-0101", 1000, "Pagos evil.co" + chr(0x301) + "m", "Acme", "es-MX")
         self.assertIn("link_or_email", gate(template(f), f))
 
+    def test_the_amount_counts_only_inside_its_frame(self):
+        # The amount written once, as a charge, without "Su factura <id> por" / "Your invoice <id> for": both missing
+        # and out of place. A gate that only looks for "$<amount> USD" would accept it (R2 mutation of 51ca3d4).
+        es = GOOD.replace("Su factura INV-0101 por $480.50 USD lleva 43 días vencida y puede pagarla",
+                          "Si no paga la factura INV-0101 se le cobrarán $480.50 USD; puede pagarla")
+        self.assertEqual(gate(es, F), ["amount_missing", "number_not_in_facts:480.50"])
+        en = GOOD_EN.replace("Your invoice INV-0101 for $480.50 USD is still open and you can pay it",
+                             "Invoice INV-0101 is still open and you can pay $480.50 USD")
+        self.assertEqual(gate(en, F_EN), ["amount_missing", "number_not_in_facts:480.50"])
+
     def test_gate_is_linear_on_long_drafts(self):
         # The unanchored email and TLD branches of _LINK were quadratic: ~1 s on 16,000 characters (note 1).
         # Linear here is ~0.07 s on 24,000 characters (measured 2026-10-14); quadratic would be ~2.6 s or more.
