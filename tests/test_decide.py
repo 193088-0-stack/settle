@@ -253,9 +253,26 @@ class ExecuteTests(unittest.TestCase):
                          [("POST", "/v2/invoicing/invoices"),
                           ("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/send")])
         self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+        self.assertEqual(self.con.execute("SELECT pay_link_url FROM invoices WHERE id = 'INV-1'").fetchone()[0],
+                         "https://www.sandbox.paypal.com/invoice/p/#X")    # the payer's link is /send's href
         self.assertEqual(self.con.execute("SELECT channel, outcome, cost_cents FROM attempts").fetchall(),
                          [("email", None, 0)])
         self.assertEqual(plan(self.con, NOW)[0]["action"], "wait")                  # cadence starts now
+
+    def test_unclaim_deletes_only_a_touch_still_pending(self):
+        # UNCLAIM runs when the POST failed. Its WHERE clause is the belt: a touch already marked real (its POST went
+        # out) survives it whatever id reaches it; only a touch still pending goes.
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
+        real_id = self.con.execute("SELECT id FROM attempts").fetchone()[0]
+        self.con.execute(decide.UNCLAIM, (real_id,))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE id = ?", (real_id,)).fetchone()[0], 1)
+        pending_id = self.con.execute(
+            "INSERT INTO attempts (ts, invoice_id, debtor_id, channel, cost_cents, metadata_json)"
+            " VALUES (?, 'INV-1', 'D1', 'email', 0, ?)",
+            (NOW.isoformat(), json.dumps({"rail": "paypal", "action": "paypal_remind", "claim": "pending"}))).lastrowid
+        self.con.execute(decide.UNCLAIM, (pending_id,))
+        self.assertEqual(self.con.execute("SELECT id FROM attempts").fetchall(), [(real_id,)])
 
     def test_a_failed_send_reuses_the_draft(self):
         invoice(self.con, "INV-1", "D1", 48000)
