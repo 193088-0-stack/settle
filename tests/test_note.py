@@ -245,7 +245,10 @@ class AyanamiProbesTests(unittest.TestCase):
                                  " $480.50 USD."), f_en),
                      (GOOD.replace("de PayPal.", "de PayPal; si paga, le bonificamos $480.50 USD."), F),
                      (GOOD.replace("Su factura", "Su factura INV-0101 por $480.50 USD. Su factura"), F),   # frame twice
-                     (GOOD.replace("lleva 43 días vencida", "lleva 43 días vencida, 43 días"), F)):
+                     (GOOD.replace("lleva 43 días vencida", "lleva 43 días vencida, 43 días"), F),
+                     # the days frame itself, twice (Asuka's review of R1-R4, note 2, N4): the frame counts once
+                     (GOOD.replace(" y puede", ". Le repito: lleva 43 días vencida, y puede"), F),
+                     (en.replace(" and you", ". Again: it is 43 days overdue, and you"), f_en)):
             self.assertNotEqual(gate(t, f), [], t)
             self.assertTrue(any(w.startswith("number_not_in_facts:") for w in gate(t, f)), (t, gate(t, f)))
         self.assertEqual((gate(GOOD, F), gate(en, f_en)), ([], []))                  # the frames themselves pass

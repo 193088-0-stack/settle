@@ -9,6 +9,7 @@ before it leaves the process. Stdlib only. Credentials come from the caller and 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import sqlite3
@@ -47,6 +48,16 @@ class RailError(Exception):
 
 class NotAwaiting(RailError):
     """PayPal no longer awaits payment on this invoice: no touch (paypal-sync books what was paid)."""
+
+
+class Ambiguous(RailError):
+    """A POST whose outcome is unknown: it may have reached PayPal and been processed, but no definite answer came back
+    (the transport failed once the request was handed over, a 5xx, a status the rail does not expect, or a 2xx body
+    that is not JSON). The caller acts as if PayPal may have done it. A GET is never ambiguous: it changes nothing.
+    Only a 4xx, or a check that stops the call before it leaves, is a definite refusal (Asuka's review of R1-R4, H1)."""
+
+
+_TRANSPORT_ERRORS = (OSError, http.client.HTTPException)   # timeout, refused, reset, DNS, TLS, incomplete read
 
 
 def points_back(inv: dict, paypal_id, ref) -> bool:
@@ -135,13 +146,19 @@ class PayPalRail:
         if self._tok and self._clock() < self._exp - 60:
             return self._tok
         basic = base64.b64encode(f"{self._id}:{self._secret}".encode()).decode()
-        st, raw = self._t("POST", self._base + "/v1/oauth2/token",
-                          {"Authorization": "Basic " + basic, "Content-Type": "application/x-www-form-urlencoded"},
-                          b"grant_type=client_credentials")
+        try:   # a token is not an action on the debtor: a token that never came back is a plain, definite failure
+            st, raw = self._t("POST", self._base + "/v1/oauth2/token",
+                              {"Authorization": "Basic " + basic, "Content-Type": "application/x-www-form-urlencoded"},
+                              b"grant_type=client_credentials")
+        except _TRANSPORT_ERRORS as e:
+            raise RailError(f"oauth failed: no answer ({type(e).__name__})") from None
         if st != 200:
             raise RailError(f"oauth failed: HTTP {st}")
-        d = json.loads(raw)
-        self._tok, self._exp = d["access_token"], self._clock() + float(d.get("expires_in", 0))
+        try:
+            d = json.loads(raw)
+            self._tok, self._exp = d["access_token"], self._clock() + float(d.get("expires_in", 0))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise RailError("oauth failed: the answer has no usable token") from None
         return self._tok
 
     def _call(self, method, path, body=None, schema=None, spec="invoicing_v2.json", ok=(200,), request=True,
@@ -153,10 +170,17 @@ class PayPalRail:
         headers = {"Authorization": "Bearer " + self._token(), "Content-Type": "application/json",
                    "Prefer": "return=representation"}
         data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
-        st, out = self._t(method, self._base + path, headers, data)
+        lost = RailError if method == "GET" else Ambiguous     # from here on, a POST may already be done at PayPal
+        try:
+            st, out = self._t(method, self._base + path, headers, data)
+        except _TRANSPORT_ERRORS as e:
+            raise lost(f"{method} {path}: no answer ({type(e).__name__})") from None
         if st not in ok:
-            raise RailError(f"{method} {path}: HTTP {st}")
-        return json.loads(out) if out else {}
+            raise (RailError if 400 <= st < 500 else lost)(f"{method} {path}: HTTP {st}")   # only a 4xx refuses
+        try:
+            return json.loads(out) if out else {}
+        except ValueError:
+            raise lost(f"{method} {path}: HTTP {st} with a body that is not JSON") from None
 
     @staticmethod
     def _pid(paypal_id) -> str:

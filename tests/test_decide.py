@@ -4,6 +4,7 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 import json
 import re
 from decimal import Decimal
+import socket
 import sqlite3
 import sys
 import unittest
@@ -282,7 +283,7 @@ class ExecuteTests(unittest.TestCase):
         def flaky(method, url, headers, body):
             if url.endswith("/send") and not getattr(flaky, "done", False):
                 flaky.done = True
-                return 500, b"{}"
+                return 422, b"{}"                       # a definite refusal: no email, the touch goes (H1)
             return real(method, url, headers, body)
         rail = PayPalRail("cid", "secret", transport=flaky)
         d = plan(self.con, NOW)[0]
@@ -415,15 +416,16 @@ class ExecuteTests(unittest.TestCase):
         self.assertNotIn("paypal_claim", self.meta())
 
     def test_a_failed_reminder_releases_the_claim(self):
-        # PayPal answers 500 to /remind, or no longer awaits payment: the claim must go with the error, or the next
-        # run (a retry, or paypal-sync's turn) is stopped for SEND_CLAIM_TTL by a run that is not alive.
+        # PayPal refuses /remind (a 4xx), or no longer awaits payment: the claim must go with the error, or the next
+        # run (a retry, or paypal-sync's turn) is stopped for SEND_CLAIM_TTL by a run that is not alive. A 5xx or a
+        # lost answer is not a refusal: test_an_emailing_post_without_a_definite_answer_holds_the_cadence.
         invoice(self.con, "INV-1", "D1", 48000, sent=True)
         d = plan(self.con, NOW)[0]
         real = self.fake.__call__
 
         def flaky(method, url, headers, body):
-            return (500, b"{}") if url.endswith("/remind") else real(method, url, headers, body)
-        with self.assertRaisesRegex(RailError, "HTTP 500"):
+            return (422, b"{}") if url.endswith("/remind") else real(method, url, headers, body)
+        with self.assertRaisesRegex(RailError, "HTTP 422"):
             execute(PayPalRail("cid", "secret", transport=flaky), self.con, dict(d), NOTE, NOW)
         self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
         self.fake.invoice["status"] = "PAID"
@@ -433,6 +435,140 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 0)
         self.fake.invoice["status"] = "SENT"
         self.assertEqual(execute(self.rail, self.con, dict(d), NOTE, NOW)["status"], "done")   # a retry goes through
+
+    def _lost(self, endpoint, answer=None):
+        """A transport where PayPal processes the first call to `endpoint` (the fake records it and changes state) and
+        then its answer is lost (socket.timeout), or comes back as `answer` (status, body) instead."""
+        real = self.fake.__call__
+
+        def transport(method, url, headers, body):
+            out = real(method, url, headers, body)
+            if url.endswith(endpoint) and not getattr(transport, "done", False):
+                transport.done = True
+                if answer is None:
+                    raise socket.timeout("timed out")
+                return answer
+            return out
+        return PayPalRail("cid", "secret", transport=transport)
+
+    def _posts(self, *ends):
+        return [p[1].rsplit("/", 1)[1] for p in self.fake.paths() if p[0] == "POST" and p[1].endswith(ends)]
+
+    def _touches(self):
+        return [(ts, json.loads(m).get("claim", "real")) for ts, m in
+                self.con.execute("SELECT ts, metadata_json FROM attempts WHERE invoice_id = 'INV-1' ORDER BY id")]
+
+    def test_an_emailing_post_without_a_definite_answer_holds_the_cadence(self):
+        # Asuka's review of R1-R4, H1. PayPal processed the /remind or the /send, but no definite answer came back (a
+        # timeout, a 5xx, a 200 where 204 is the answer). Before, the except deleted the touch and the next run, a
+        # minute later, emailed the debtor again (2 reminders; or a send and then a reminder). Now the claim goes and
+        # the touch stays pending: the debtor gets one email, and that touch is never credited.
+        cases = (("paypal_remind", "/remind", None), ("paypal_remind", "/remind", (500, b"{}")),
+                 ("paypal_remind", "/remind", (200, b"{}")), ("paypal_send", "/send", None),
+                 ("paypal_send", "/send", (503, b"")), ("paypal_send", "/send", (200, b"<html>")))
+        for action, endpoint, answer in cases:
+            with self.subTest(action=action, answer=answer):
+                self.setUp()
+                invoice(self.con, "INV-1", "D1", 48000, sent=(action == "paypal_remind"))
+                if action == "paypal_send":
+                    self.fake.invoice["status"] = "DRAFT"
+                d = plan(self.con, NOW)[0]
+                self.assertEqual(d["action"], action)
+                rail = self._lost(endpoint, answer)
+                with self.assertRaises(paypal.Ambiguous):
+                    execute(rail, self.con, dict(d), NOTE, NOW)
+                self.assertNotIn("paypal_claim", self.meta())
+                self.assertEqual(self._touches(), [(NOW.isoformat(), "pending")])
+                for minutes in (1, 2, 60 * 24 * 7 - 1):
+                    self.assertEqual(plan(self.con, NOW + timedelta(minutes=minutes))[0]["action"], "wait")
+                with self.assertRaisesRegex(RailError, "cadence"):
+                    execute(rail, self.con, dict(d), NOTE, NOW + timedelta(minutes=1))
+                self.assertEqual(self._posts("/send", "/remind"), [endpoint[1:]])        # one email, not two
+                self.assertEqual(resolve_attempts(self.con, NOW + timedelta(days=8)),
+                                 {"paid": 0, "no_answer": 0, "not_placed": 1, "open": 0})
+                self.assertEqual(p_pay(self.con, "D1", "email"), (None, 0))
+
+    def test_a_lost_send_is_settled_by_a_get_after_the_cadence(self):
+        # The send's answer was lost: after 7 days plan offers the send again (paypal_sent was never set); the GET
+        # sees SENT, no second /send, and the first touch stays the only one (UNCLAIM_IF_HELD drops the new one).
+        invoice(self.con, "INV-1", "D1", 48000)
+        self.fake.invoice["status"] = "DRAFT"
+        with self.assertRaises(paypal.Ambiguous):
+            execute(self._lost("/send"), self.con, plan(self.con, NOW)[0], NOTE, NOW)
+        later = NOW + timedelta(days=7)
+        d = plan(self.con, later)[0]
+        self.assertEqual(d["action"], "paypal_send")
+        self.assertEqual(execute(self.rail, self.con, d, NOTE, later)["status"], "already_sent")
+        self.assertEqual(self._touches(), [(NOW.isoformat(), "pending")])
+        self.assertEqual(self._posts("/send", "/remind"), ["send"])
+        self.assertEqual(plan(self.con, later + timedelta(minutes=1))[0]["action"], "paypal_remind")
+
+    def test_already_sent_with_no_touch_holds_the_cadence(self):
+        # PayPal has the stored draft as SENT and Settle has no touch for it (sent from PayPal's site, or a database
+        # from before H1): PayPal emailed the debtor at a time Settle does not know, so this claim's pending touch stays
+        # and holds the 7 days; before, a reminder went out a minute later.
+        invoice(self.con, "INV-1", "D1", 48000)
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
+                         (json.dumps({"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"}),))
+        self.assertEqual(execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)["status"], "already_sent")
+        self.assertEqual(self._touches(), [(NOW.isoformat(), "pending")])
+        self.assertEqual(plan(self.con, NOW + timedelta(minutes=1))[0]["action"], "wait")
+        self.assertEqual(self._posts("/send", "/remind"), [])
+
+    def test_no_answer_before_the_email_releases_the_touch(self):
+        # Only the emailing POST holds the cadence. A GET without answer (still_awaited, or the reused draft's GET) is
+        # a plain RailError; a draft whose creation got no answer never emailed anyone (an orphan draft at most):
+        # in both, the touch goes and a retry at once goes through, with one email.
+        for action, endpoint in (("paypal_remind", "/INV2-AAAA-BBBB-CCCC-DDDD"), ("paypal_send", "/invoices")):
+            with self.subTest(action=action):
+                self.setUp()
+                invoice(self.con, "INV-1", "D1", 48000, sent=(action == "paypal_remind"))
+                if action == "paypal_send":
+                    self.fake.invoice["status"] = "DRAFT"
+                d = plan(self.con, NOW)[0]
+                with self.assertRaises(RailError) as cm:
+                    execute(self._lost(endpoint), self.con, dict(d), NOTE, NOW)
+                self.assertEqual(isinstance(cm.exception, paypal.Ambiguous), action == "paypal_send")
+                self.assertEqual((self._touches(), "paypal_claim" in self.meta()), ([], False))
+                self.assertEqual(execute(self.rail, self.con, dict(d), NOTE, NOW)["status"], "done")
+                self.assertEqual(self._posts("/send", "/remind"), [action.split("_")[1]])
+                self.assertEqual([t[1] for t in self._touches()], ["real"])
+
+    def test_an_unexpected_error_before_the_reminder_releases_the_touch(self):
+        # still_awaited's GET answers 200 with JSON that is not an invoice (a list): an error the rail does not know,
+        # but it came before the /remind, so no email can have gone out: the touch goes, as for a refusal.
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        d = plan(self.con, NOW)[0]
+        with self.assertRaises(AttributeError):
+            execute(self._lost("/INV2-AAAA-BBBB-CCCC-DDDD", (200, b"[]")), self.con, dict(d), NOTE, NOW)
+        self.assertEqual((self._touches(), self._posts("/send", "/remind")), ([], []))
+        self.assertNotIn("paypal_claim", self.meta())
+
+    def test_a_send_the_gate_stops_before_it_leaves_releases_the_touch(self):
+        # A reused draft goes straight to rail.send, whose QA gate runs before the POST: a Blocked there is a definite
+        # refusal (no request left), so the touch goes and the cadence is not held for an email that never existed.
+        invoice(self.con, "INV-1", "D1", 48000)
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
+                         (json.dumps({"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"}),))
+        self.fake.invoice["status"] = "DRAFT"
+        d = plan(self.con, NOW)[0]
+        with self.assertRaises(Blocked):
+            execute(self.rail, self.con, dict(d), "", NOW)
+        self.assertEqual((self._touches(), self._posts("/send", "/remind")), ([], []))
+        self.assertEqual(execute(self.rail, self.con, dict(d), NOTE, NOW)["status"], "done")
+
+    def test_the_claim_takes_the_write_lock_before_it_reads(self):
+        # Asuka's review of R1-R4, note 1 (D15): with a deferred BEGIN two runs both read and the loser fails with
+        # sqlite3.OperationalError ("database is locked", measured with 2 OS processes) instead of the RailError that
+        # paypal-plan.py reports and moves past. BEGIN IMMEDIATE takes the write lock before the first read.
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        seen = []
+        self.con.set_trace_callback(seen.append)
+        try:
+            decide._claim(self.con, "INV-1", "paypal_remind", NOW)
+        finally:
+            self.con.set_trace_callback(None)
+        self.assertEqual(seen[0], "BEGIN IMMEDIATE")
 
     def _last_write_fails(self):
         # Hole 3a (R1, measured by R2): the POST went out, then the write that records the touch fails ("database is

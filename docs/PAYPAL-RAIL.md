@@ -79,16 +79,24 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
   `execute`, under SQLite's write lock (`BEGIN IMMEDIATE`) so two overlapping `--execute` runs touch an invoice once:
   an sms/voz handoff re-reads the touches and any live `paypal_claim` right before its INSERT; a send or reminder
   first claims the invoice (`paypal_claim` in its metadata) and, in the same transaction, writes its touch as
-  pending (`claim: pending`), and only then calls PayPal (Ayanami's review of 9f42d80, (1)). A failed call deletes
-  the pending touch and releases the claim; a good one marks the touch real and releases the claim. A claim left by a
+  pending (`claim: pending`), and only then calls PayPal (Ayanami's review of 9f42d80, (1)). A good call marks the
+  touch real and releases the claim. A failed call always releases the claim; it deletes the pending touch only
+  when no email can have reached the debtor: the error came before the emailing POST (/send, /remind), or that
+  POST was refused for sure (a 4xx, or a check that stopped it before it left). An emailing POST with no definite
+  answer (`rails.paypal.Ambiguous`: no answer, a 5xx, an unexpected status or body) may have emailed the debtor,
+  so its touch stays pending: it holds the 7-day cadence and is never credited (Asuka's review of R1-R4, H1:
+  before, a lost answer deleted it and the next run, a minute later, emailed the debtor again). A GET never is
+  ambiguous, and a draft whose creation got no answer never emailed anyone. The price: if that POST really
+  failed, the next touch waits 7 days. A claim left by a
   run that died stops other runs for 15 minutes, with its time in the error, and is then replaced (a stored draft is
   reused; a draft created but not stored stays unsent in PayPal). Its pending touch is not: Settle cannot tell
   whether that POST went out, so the touch holds the 7-day cadence (no second email when the write after a good POST
   fails, hole 3a) and is never credited (`not_placed` once its window passes). The price: a run that dies before its
   POST delays that invoice's next touch by 7 days. For a send, PayPal itself settles the doubt: when the stored
   draft is reused, the send GETs it first and, if PayPal no longer has it as DRAFT, marks `paypal_sent` from that
-  answer without a second /send (what PayPal answers to one is not measured) and adds no touch (`already_sent`), so
-  `paypal-sync` sees the invoice again; `paypal-sync` skips it only until then. Measured with threads and a fake PayPal, and with two
+  answer without a second /send (what PayPal answers to one is not measured) and adds no touch when an earlier one
+  holds the cadence (`already_sent`); if none does (sent outside Settle), its pending touch stays and holds it.
+  `paypal-sync` then sees the invoice again; `paypal-sync` skips it only until then. Measured with threads and a fake PayPal, and with two
   OS processes in the review rounds (tools outside the repo). Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
   re-runs on fresh debtor data before every PayPal call. A draft left by a failed send is reused, never duplicated.
 - **Learning:** `resolve_attempts` labels PayPal touches and confirmed handoffs `paid` / `no_answer` by last-touch

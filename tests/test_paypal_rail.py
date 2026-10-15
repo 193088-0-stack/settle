@@ -3,6 +3,7 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import base64
 import json
+import socket
 import sqlite3
 import sys
 import unittest
@@ -166,6 +167,38 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(sent["detail"]["reference"], "INV-0101")
         self.assertEqual(sent["items"][0]["unit_amount"], {"currency_code": "USD", "value": "480.00"})
         self.assertTrue(all(c[2]["Authorization"] == "Bearer A21-token" for c in fake.calls[1:]))
+
+    def test_only_a_post_without_a_definite_answer_is_ambiguous(self):
+        # H1 (Asuka's review of R1-R4): which failures may hide a POST PayPal already processed. A 4xx is a refusal; a
+        # GET changes nothing; a token that never came back means no invoicing request left. Everything else after a
+        # POST was handed over (no answer, a 5xx, an unexpected status, a 2xx body that is not JSON) is Ambiguous.
+        pid = "INV2-AAAA-BBBB-CCCC-DDDD"
+
+        def rail_with(fail_on, answer):
+            fake = FakePayPal()
+
+            def transport(method, url, headers, body):
+                if url.endswith(fail_on):
+                    if answer is None:
+                        raise socket.timeout("timed out")
+                    return answer
+                return fake(method, url, headers, body)
+            return PayPalRail("id", "secret", transport=transport)
+        cases = ((("/remind", None), "remind", True), (("/remind", (500, b"{}")), "remind", True),
+                 (("/remind", (200, b"{}")), "remind", True), (("/send", (200, b"<html>")), "send", True),
+                 (("/send", (503, b"")), "send", True), (("/remind", (422, b"{}")), "remind", False),
+                 (("/send", (404, b"{}")), "send", False), ((pid, None), "get", False), ((pid, (500, b"{}")), "get", False),
+                 ((pid, (200, b"<html>")), "get", False), (("/oauth2/token", None), "remind", False),
+                 (("/oauth2/token", (200, b"{}")), "remind", False), (("/oauth2/token", (200, b"<html>")), "send", False))
+        for (fail_on, answer), op, ambiguous in cases:
+            with self.subTest(fail_on=fail_on, answer=answer, op=op):
+                rail = rail_with(fail_on, answer)
+                call = {"remind": lambda: rail.remind(pid, DEBTOR, NOTE), "send": lambda: rail.send(pid, DEBTOR, NOTE),
+                        "get": lambda: rail.get(pid)}[op]
+                with self.assertRaises(RailError) as cm:
+                    call()
+                self.assertEqual(isinstance(cm.exception, paypal.Ambiguous), ambiguous, str(cm.exception))
+                self.assertNotIn("secret", str(cm.exception))
 
     def test_token_is_cached_until_near_expiry(self):
         fake, now = FakePayPal(), [1000.0]

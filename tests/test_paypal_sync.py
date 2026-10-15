@@ -4,6 +4,7 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 import importlib.util
 import io
 import json
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -119,6 +120,24 @@ class SyncTests(unittest.TestCase):
         out = sync_paid(PayPalRail("id", "secret", transport=fake), con)
         self.assertEqual([(r["invoice_id"], r["status"]) for r in out], [("INV-1", "error"), ("INV-2", "booked")])
         self.assertIn("HTTP 500", out[0]["why"])
+        self.assertEqual(earned(con), (48000, 1))
+        self.assertFalse(con.in_transaction)
+
+    def test_a_get_without_answer_does_not_stop_the_others(self):
+        # The same promise when the GET of one invoice gets no answer at all (socket.timeout): before H1 the timeout
+        # escaped sync_paid and the invoices after it were never read (measured on 8bb0fa9: TimeoutError, 0 booked).
+        con = make_db()
+        add_invoice(con, "INV-1", "INV2-AAAA")
+        add_invoice(con, "INV-2", "INV2-BBBB")
+        fake = FakeBook([pp("INV2-AAAA", "INV-1"), pp("INV2-BBBB", "INV-2")])
+
+        def transport(method, url, headers, body):
+            if method == "GET" and url.endswith("/INV2-AAAA"):
+                raise socket.timeout("timed out")
+            return fake(method, url, headers, body)
+        out = sync_paid(PayPalRail("id", "secret", transport=transport), con)
+        self.assertEqual([(r["invoice_id"], r["status"]) for r in out], [("INV-1", "error"), ("INV-2", "booked")])
+        self.assertIn("no answer", out[0]["why"])
         self.assertEqual(earned(con), (48000, 1))
         self.assertFalse(con.in_transaction)
 

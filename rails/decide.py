@@ -33,7 +33,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from functools import reduce
 from math import gcd
 
-from rails.paypal import AWAITING, Blocked, PayPalRail, RailError, points_back, qa, still_awaited
+from rails.paypal import AWAITING, Ambiguous, Blocked, PayPalRail, RailError, points_back, qa, still_awaited
 
 # PayPal US, "Invoicing Transaction Rates" (paypal.com/us/business/paypal-business-fees, read 2026-10-14 07:50 CST):
 #   "PayPal Checkout, Pay with Venmo, or PayPal Guest Checkout" 3.49% + fixed fee
@@ -237,6 +237,26 @@ def record(con: sqlite3.Connection, decisions: list[dict], now: datetime) -> int
 
 RELEASE = "UPDATE invoices SET metadata_json = json_remove(metadata_json, '$.paypal_claim') WHERE id = ?"
 UNCLAIM = "DELETE FROM attempts WHERE id = ? AND json_extract(metadata_json, '$.claim') = 'pending'"
+# already_sent: PayPal emailed the debtor at a time Settle does not know. The new pending touch goes only if another
+# touch of this invoice already holds the cadence (the lost send's own pending touch); if none does (the invoice was
+# sent outside Settle), it stays and holds the cadence, so no reminder follows a minute later.
+UNCLAIM_IF_HELD = UNCLAIM + (" AND EXISTS (SELECT 1 FROM attempts AS o WHERE o.invoice_id = attempts.invoice_id"
+                             " AND o.id != attempts.id)")
+
+
+def _after_error(con: sqlite3.Connection, inv_id: str, att_id: int, emailing: bool, e: Exception) -> None:
+    """After a PayPal call raised, the claim always goes. The pending touch goes only when no email can have reached the
+    debtor: the error came before the emailing POST (/send, /remind), or that POST was refused for sure (a 4xx, or a
+    check that stopped it before it left: QA gate, spec check, token). Any other end of the emailing POST is not a
+    refusal (rails.paypal.Ambiguous: no answer, a 5xx, an unexpected status or body; or an error the rail does not
+    know): PayPal may have emailed the debtor, so the touch stays pending, holds the 7-day cadence and is never credited
+    (Asuka's review of R1-R4, H1: before, a lost answer deleted it and the next run, a minute later, emailed the debtor
+    again). The price: if that POST really failed, the next touch waits 7 days."""
+    refused = isinstance(e, (Blocked, RailError)) and not isinstance(e, Ambiguous)
+    if emailing and not refused:
+        _write(con, (RELEASE, (inv_id,)))
+    else:
+        _write(con, (RELEASE, (inv_id,)), (UNCLAIM, (att_id,)))
 
 
 def _claim(con: sqlite3.Connection, inv_id: str, a: str, when: datetime) -> tuple[dict, int]:
@@ -326,6 +346,7 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
     writes = []
     if a == "paypal_send":
         meta, att_id = _claim(con, inv_id, a, when)
+        emailing = False
         try:
             pid = meta.get("paypal_invoice_id")
             if pid:                 # a draft left by an earlier run is reused, never duplicated. Did its send go out?
@@ -333,21 +354,24 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
                 if not points_back(inv, pid, inv_id):
                     raise RailError("PayPal invoice does not point back to this Settle invoice")
                 if inv.get("status") != "DRAFT":
-                    # PayPal already sent it: that run's POST went out and its last write was lost. No second /send
-                    # (what PayPal answers to one is not measured); record what PayPal says, and no new touch now.
+                    # PayPal already sent it: an earlier POST went out and its answer or its last write was lost. No
+                    # second /send (what PayPal answers to one is not measured); record what PayPal says. No new touch
+                    # when an earlier one already holds the cadence; if none does (sent outside Settle), this one stays
+                    # pending and holds it, so no reminder follows a minute later (UNCLAIM_IF_HELD).
                     link = ((inv.get("detail") or {}).get("metadata") or {}).get("recipient_view_url")
                     _write(con, ("UPDATE invoices SET metadata_json = json_set(json_remove(metadata_json,"
                                  " '$.paypal_claim'), '$.paypal_sent', json('true')),"
                                  " pay_link_url = COALESCE(?, pay_link_url) WHERE id = ?", (link, inv_id)),
-                           (UNCLAIM, (att_id,)))
+                           (UNCLAIM_IF_HELD, (att_id,)))
                     return {"status": "already_sent", "action": a, "paypal_invoice_id": pid}
-            else:
+            else:   # a draft never emails the debtor: if its creation has no answer, the touch goes (see _after_error)
                 meta["paypal_invoice_id"] = rail.create_draft({"id": inv_id, "amount_cents": amount}, debtor, note)
                 _write(con, ("UPDATE invoices SET metadata_json = json_set(metadata_json, '$.paypal_invoice_id', ?)"
                              " WHERE id = ?", (meta["paypal_invoice_id"], inv_id)))      # keeps the claim
+            emailing = True                                     # from here on, PayPal may email the debtor
             sent = rail.send(meta["paypal_invoice_id"], debtor, note)
-        except Exception:
-            _write(con, (RELEASE, (inv_id,)), (UNCLAIM, (att_id,)))      # no email went out: no touch
+        except Exception as e:
+            _after_error(con, inv_id, att_id, emailing, e)
             raise
         meta["paypal_sent"] = True                   # only these two keys change: what others wrote meanwhile stays
         writes.append(("UPDATE invoices SET metadata_json = json_set(json_remove(metadata_json, '$.paypal_claim'),"
@@ -357,11 +381,13 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
             raise RailError("not sent on PayPal yet: plan is stale")
         qa(debtor, note)                                          # local gate first: a blocked debtor costs no call
         meta, att_id = _claim(con, inv_id, a, when)
+        emailing = False
         try:
             still_awaited(rail, meta["paypal_invoice_id"], inv_id)    # never remind a paid or cancelled invoice
+            emailing = True                                           # from here on, PayPal may email the debtor
             rail.remind(meta["paypal_invoice_id"], debtor, note)
-        except Exception:
-            _write(con, (RELEASE, (inv_id,)), (UNCLAIM, (att_id,)))
+        except Exception as e:
+            _after_error(con, inv_id, att_id, emailing, e)
             raise
         writes.append((RELEASE, (inv_id,)))
     else:
