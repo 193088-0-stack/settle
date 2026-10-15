@@ -11,6 +11,7 @@ Coloca llamada outbound al deudor: Twilio dial + voz sintetizada (ElevenLabs pri
 - `debtor` (object): `{id, name, phone, language, contact_consent, opt_out, timezone}`
 - `invoice` (object): `{id, amount_usd, due_date, days_overdue}`
 - `pay_link_url` (string): Stripe Payment Link generado por `settle-create-pay-link`
+- `attempt_id` (int, solo en el riel de PayPal): lo imprime `scripts/paypal-plan.py --execute` al entregar la llamada; ver paso 5b
 
 ## Procedure
 
@@ -97,6 +98,17 @@ ledger.insert(kind='spend', concept='twilio_call',
               amount_cents=-13,  # ~$0.013/min outbound MX
               metadata={'call_sid': call.sid, 'debtor_id': debtor.id})
 ```
+
+### 5b. Confirmar el handoff (riel de PayPal)
+
+Si la llamada vino de `scripts/paypal-plan.py --execute` (trae `attempt_id`), reportar si se colocó, sobre la misma base:
+
+```bash
+python3 scripts/paypal-handoff.py --db app/settle.db --attempt <attempt_id> --done       # colocada (contestó o no)
+python3 scripts/paypal-handoff.py --db app/settle.db --attempt <attempt_id> --not-done   # no se pudo colocar (paso 1 bloqueó o difirió, o Twilio falló)
+```
+
+Sin confirmar, el intento termina `not_placed` al vencer la ventana y P_pay(voz) no aprende de él (`rails/decide.py`, `confirm_handoff`). Confirmar dos veces se rechaza (exit 1).
 
 ### 6. Handle del gather (objeciones)
 
