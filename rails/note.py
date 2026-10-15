@@ -8,14 +8,16 @@ So the only debtor-facing text Settle controls on PayPal is detail.note, written
 Claude Haiku drafts it per debtor and language; the model phrases, it never picks a number.
 
 gate() accepts a draft only if it is complete (stop_reason end_turn) and at most MAX_CHARS, and carries, verbatim, the
-three sentences the system prompt asks for: the AI disclosure with the business name, the amount as "$<amount> USD"
-and, as the last sentence, the opt-out (these contain the phrases of skills/settle-qa.md that rails.paypal.qa checks).
-It must name the invoice id. Then the required sentences, the days overdue written as "<n> días" / "<n> days", the
-names and the invoice id are removed (names with word boundaries), and what is left must have: no digit at all, no
+three sentences the system prompt asks for: the AI disclosure with the business name, the amount in its frame "Su
+factura <id> por $<amount> USD" / "Your invoice <id> for $<amount> USD" and, as the last sentence, the opt-out (these
+contain the phrases of skills/settle-qa.md that rails.paypal.qa checks). It must name the invoice id. Then the required
+sentences, the amount frame once, the days overdue once and only in their frame "lleva <n> días vencida" / "is <n> days
+overdue", the names and the invoice id are removed (names with word boundaries), and what is left must have: no
+character outside printable ASCII, Latin-1 letters and common punctuation (_BAD_CHAR), no digit at all, no
 number word (es/en, NUMBER_WORDS), no deadline, day, weekday, discount, fee or offer (TERMS), no threat or pressure
 word (THREATS, with the Spanish mirror of the English entries), no second AI disclosure and no domain of any TLD
-(_DOMAIN). Links, email addresses and the usual TLDs are checked on the full text (_LINK), so a name that carries one
-blocks the template too.
+(_DOMAIN). Links, email addresses and the usual TLDs are checked on the full text (_LINK), also without format chars
+and in NFKC, so a name that carries one blocks the template too.
 The word checks are lists: they catch the words listed, not every way to write a number or a deadline ("unos cuantos",
 "a few" or "varios" pass). That is why the claim is "every digit and every listed number word", not "every number".
 Anything else (a rejected draft, an HTTP error, a timeout, no API key) sends a fixed template that passes the same

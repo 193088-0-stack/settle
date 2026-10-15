@@ -104,12 +104,16 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
   prices read on platform.claude.com on 2026-10-14 (models overview, versioning, pricing). It receives only the
   debtor's name, the invoice id, the amount and the days overdue, never the email or phone.
 - **Gate (deterministic):** complete (`stop_reason` end_turn), at most 600 characters, and three sentences verbatim:
-  the AI disclosure with the business name, the amount as `$<amount> USD`, and the opt-out as the last sentence; the
-  invoice id must be there. After removing those, the facts (names with word boundaries, the invoice id) and the days
-  overdue written as `<n> días` / `<n> days`, what is left may hold no digit, no number word (es/en: cardinals,
+  the AI disclosure with the business name, the amount in its frame `Su factura <id> por $<amount> USD` / `Your
+  invoice <id> for $<amount> USD`, and the opt-out as the last sentence; the invoice id must be there. After removing
+  those (the amount frame once), the facts (names with word boundaries, the invoice id) and the days overdue once and
+  only in their frame `lleva <n> días vencida` / `is <n> days overdue`, a fact's digits in any other role (a deadline,
+  a charge) are rejected (Ayanami's review of 75ed48d, block 1), and what is left may hold no invisible, fullwidth or
+  look-alike character (block 2), no digit, no number word (es/en: cardinals,
   percent, ordinals, half, dozen), no deadline, day, weekday, discount, fee or offer word, no threat or pressure word
   (with the Spanish mirror: cobranza, despacho, judicial, juicio, juzgado, tribunal, Círculo de Crédito, historial
-  crediticio, reporte), no second AI disclosure, and no link, email or domain. The word checks are lists, so the
+  crediticio, reporte), no second AI disclosure, and no link, email or domain (links also checked without format
+  chars and in NFKC). The word checks are lists, so the
   honest claim is "every digit and every listed word", not "every number". A rejected draft, an HTTP error, a timeout
   or no key send the fixed template, which passes the same gate; if even the template fails, nothing is sent. Opt-out
   or missing consent block before any model call. Then `rails.paypal.qa` runs again and the body is validated against
