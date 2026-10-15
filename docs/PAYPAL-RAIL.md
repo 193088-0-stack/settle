@@ -95,7 +95,8 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
   POST delays that invoice's next touch by 7 days. For a send, PayPal itself settles the doubt: when the stored
   draft is reused, the send GETs it first and, if PayPal no longer has it as DRAFT, marks `paypal_sent` from that
   answer without a second /send (what PayPal answers to one is not measured) and adds no touch when an earlier one
-  holds the cadence (`already_sent`); if none does (sent outside Settle), its pending touch stays and holds it.
+  holds the cadence (`already_sent`; only an earlier PayPal send counts, not an email from another path); if none does
+  (sent outside Settle), its pending touch stays and holds it.
   `paypal-sync` then sees the invoice again; `paypal-sync` skips it only until then. Measured with threads and a fake PayPal, and with two
   OS processes in the review rounds (tools outside the repo). Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
   re-runs on fresh debtor data before every PayPal call. A draft left by a failed send is reused, never duplicated.

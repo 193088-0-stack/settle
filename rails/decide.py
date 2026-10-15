@@ -237,9 +237,9 @@ def record(con: sqlite3.Connection, decisions: list[dict], now: datetime) -> int
 
 RELEASE = "UPDATE invoices SET metadata_json = json_remove(metadata_json, '$.paypal_claim') WHERE id = ?"
 UNCLAIM = "DELETE FROM attempts WHERE id = ? AND json_extract(metadata_json, '$.claim') = 'pending'"
-# already_sent: PayPal emailed the debtor at a time Settle does not know. The new pending touch goes only if another
-# touch of this invoice already holds the cadence (the lost send's own pending touch); if none does (the invoice was
-# sent outside Settle), it stays and holds the cadence, so no reminder follows a minute later.
+# already_sent: PayPal emailed the debtor at a time Settle does not know. The new pending touch goes only if an earlier
+# PayPal send of this invoice already holds the cadence (the lost send's own pending touch); any other touch does not
+# count (Ayanami, b642b39 H1). If none does (the invoice was sent outside Settle), it stays, so no reminder follows.
 UNCLAIM_IF_HELD = UNCLAIM + (" AND EXISTS (SELECT 1 FROM attempts AS o WHERE o.invoice_id = attempts.invoice_id"
                              " AND o.id != attempts.id AND json_extract(o.metadata_json, '$.rail') = 'paypal'"
                              " AND json_extract(o.metadata_json, '$.action') = 'paypal_send')")

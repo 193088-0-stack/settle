@@ -2,6 +2,7 @@
 Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import base64
+import http.client
 import json
 import socket
 import sqlite3
@@ -199,6 +200,23 @@ class FlowTests(unittest.TestCase):
                     call()
                 self.assertEqual(isinstance(cm.exception, paypal.Ambiguous), ambiguous, str(cm.exception))
                 self.assertNotIn("secret", str(cm.exception))
+
+    def test_an_incomplete_read_is_a_lost_answer_too(self):
+        # Ayanami's M9 on b642b39: http.client.IncompleteRead is an HTTPException, not an OSError. Without it in
+        # _TRANSPORT_ERRORS it escaped raw from paypal-plan.py: on the /remind it is Ambiguous, on the token a RailError.
+        pid = "INV2-AAAA-BBBB-CCCC-DDDD"
+        for fail_on, ambiguous in (("/remind", True), ("/oauth2/token", False)):
+            with self.subTest(fail_on=fail_on):
+                fake = FakePayPal()
+
+                def transport(method, url, headers, body, fail_on=fail_on, fake=fake):
+                    if url.endswith(fail_on):
+                        raise http.client.IncompleteRead(b"")
+                    return fake(method, url, headers, body)
+                rail = PayPalRail("id", "secret", transport=transport)
+                with self.assertRaises(RailError) as cm:
+                    rail.remind(pid, DEBTOR, NOTE)
+                self.assertEqual(isinstance(cm.exception, paypal.Ambiguous), ambiguous, str(cm.exception))
 
     def test_token_is_cached_until_near_expiry(self):
         fake, now = FakePayPal(), [1000.0]
