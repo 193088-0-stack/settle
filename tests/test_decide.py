@@ -302,14 +302,33 @@ class ExecuteTests(unittest.TestCase):
         for age, stops in ((timedelta(minutes=1), True), (decide.SEND_CLAIM_TTL + timedelta(minutes=1), False)):
             at = (datetime.now(timezone.utc) - age).isoformat()
             self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
-                             (json.dumps({"paypal_sending": at}),))
+                             (json.dumps({"paypal_claim": at}),))
             if stops:
-                with self.assertRaisesRegex(RailError, "another run claimed this send at " + re.escape(at)):
+                with self.assertRaisesRegex(RailError, "another run claimed this invoice at " + re.escape(at)):
                     execute(self.rail, self.con, d, NOTE, NOW)
                 self.assertEqual(self.fake.calls, [])
             else:
                 self.assertEqual(execute(self.rail, self.con, d, NOTE, NOW)["status"], "done")
         self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+
+    def test_two_overlapping_runs_send_one_reminder(self):
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        d = plan(self.con, NOW)[0]
+        self.assertEqual(d["action"], "paypal_remind")
+        rival_fake = awaiting(FakePayPal())
+        real = self.fake.__call__
+
+        def rival_runs_during_get(method, url, headers, body):
+            if method == "GET" and not getattr(rival_runs_during_get, "done", False):
+                rival_runs_during_get.done = True
+                with self.assertRaises(RailError):
+                    execute(PayPalRail("cid", "secret", transport=rival_fake), self.con, dict(d), NOTE, NOW)
+            return real(method, url, headers, body)
+        execute(PayPalRail("cid", "secret", transport=rival_runs_during_get), self.con, d, NOTE, NOW)
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+        reminds = [p for f in (self.fake, rival_fake) for p in f.paths() if p[1].endswith("/remind")]
+        self.assertEqual(len(reminds), 1)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 1)
 
     def test_remind_calls_remind_once(self):
         invoice(self.con, "INV-1", "D1", 48000, sent=True)

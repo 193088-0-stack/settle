@@ -232,27 +232,34 @@ def record(con: sqlite3.Connection, decisions: list[dict], now: datetime) -> int
     return len(decisions)
 
 
-def _claim_send(con: sqlite3.Connection, inv_id: str) -> dict:
-    """Claim the PayPal send of an invoice under the write lock, before any POST, so two overlapping runs never send
-    two invoices for one debt (Ayanami's review of 9f42d80, (1)). Returns the fresh metadata without the claim. A claim
-    younger than SEND_CLAIM_TTL stops the other run; an older one is taken as left by a run that died, and is replaced:
-    a draft already stored is reused, one created but not stored stays an unsent draft in PayPal."""
+RELEASE = "UPDATE invoices SET metadata_json = json_remove(metadata_json, '$.paypal_claim') WHERE id = ?"
+
+
+def _claim(con: sqlite3.Connection, inv_id: str, a: str, when: datetime) -> dict:
+    """Claim a PayPal send or reminder under the write lock, before any POST, so two overlapping runs never send two
+    invoices for one debt, nor two reminders (Ayanami's review of 9f42d80, (1)). paypal_sent and the cadence are read
+    again here. Returns the fresh metadata without the claim. A claim younger than SEND_CLAIM_TTL stops the other run;
+    an older one is taken as left by a run that died, and is replaced: a draft already stored is reused, one created
+    but not stored stays an unsent draft in PayPal."""
     at = datetime.now(timezone.utc)
     _tx(con)
     try:
         meta = _meta(con.execute("SELECT metadata_json FROM invoices WHERE id = ?", (inv_id,)).fetchone()[0])
-        if meta.get("paypal_sent"):
+        if a == "paypal_send" and meta.get("paypal_sent"):
             raise RailError("already sent on PayPal: plan is stale")
-        claim = meta.get("paypal_sending")
+        last = [_parse(s) for (s,) in con.execute("SELECT ts FROM attempts WHERE invoice_id = ?", (inv_id,))]
+        if last and when - max(last) < timedelta(days=REMIND_EVERY_DAYS):
+            raise RailError("touched inside the cadence window: plan is stale")
+        claim = meta.get("paypal_claim")
         if claim and at - _parse(claim) < SEND_CLAIM_TTL:
-            raise RailError(f"another run claimed this send at {claim}: plan is stale")
-        meta["paypal_sending"] = at.isoformat()
+            raise RailError(f"another run claimed this invoice at {claim}: plan is stale")
+        meta["paypal_claim"] = at.isoformat()
         con.execute("UPDATE invoices SET metadata_json = ? WHERE id = ?", (json.dumps(meta), inv_id))
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
         raise
-    del meta["paypal_sending"]
+    del meta["paypal_claim"]
     return meta
 
 
@@ -303,7 +310,7 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
                 "attempt_id": att_id}
     writes = []
     if a == "paypal_send":
-        meta = _claim_send(con, inv_id)
+        meta = _claim(con, inv_id, a, when)
         try:
             if not meta.get("paypal_invoice_id"):        # a draft left by a failed send is reused, never duplicated
                 meta["paypal_invoice_id"] = rail.create_draft({"id": inv_id, "amount_cents": amount}, debtor, note)
@@ -311,8 +318,7 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
                              " WHERE id = ?", (meta["paypal_invoice_id"], inv_id)))      # keeps the claim
             sent = rail.send(meta["paypal_invoice_id"], debtor, note)
         except Exception:
-            _write(con, ("UPDATE invoices SET metadata_json = json_remove(metadata_json, '$.paypal_sending')"
-                         " WHERE id = ?", (inv_id,)))
+            _write(con, (RELEASE, (inv_id,)))
             raise
         meta["paypal_sent"] = True                   # the write below stores meta without the claim: released
         writes.append(("UPDATE invoices SET metadata_json = ?, pay_link_url = ? WHERE id = ?",
@@ -321,8 +327,14 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
         if not meta.get("paypal_sent"):
             raise RailError("not sent on PayPal yet: plan is stale")
         qa(debtor, note)                                          # local gate first: a blocked debtor costs no call
-        still_awaited(rail, meta["paypal_invoice_id"], inv_id)    # never remind a paid or cancelled invoice
-        rail.remind(meta["paypal_invoice_id"], debtor, note)
+        meta = _claim(con, inv_id, a, when)
+        try:
+            still_awaited(rail, meta["paypal_invoice_id"], inv_id)    # never remind a paid or cancelled invoice
+            rail.remind(meta["paypal_invoice_id"], debtor, note)
+        except Exception:
+            _write(con, (RELEASE, (inv_id,)))
+            raise
+        writes.append((RELEASE, (inv_id,)))
     else:
         raise RailError(f"unknown action {a}")
     writes.append(("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, outcome, cost_cents, metadata_json)"
