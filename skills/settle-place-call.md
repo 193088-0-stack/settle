@@ -120,7 +120,7 @@ Webhook `/twilio/gather` recibe DTMF/speech del deudor → Nemotron analiza inte
 | "no es a mí" | Disculpa + marcar `wrong_contact=true` en debtor |
 | "hablo después" | Agendar callback + ofrecer pay link por SMS |
 | "1 hablar con humano" | Transferir a Twilio queue de humano (si configurado) o agendar callback |
-| timeout / cuelga | Marcar attempt como `no_answer` |
+| timeout / cuelga | La llamada se colocó: paso 5b con `--done`. En el riel de PayPal la skill no escribe `no_answer`: el outcome lo pone `resolve_attempts` (`rails/decide.py`) al vencer la ventana de 7 días sin pago (`no_answer`) o al llegar el pago (`paid`) |
 | confirmado pago | Felicitar + reenviar pay link |
 
 ### 7. Si la llamada genera pago → webhook entrante de Stripe (settle-ledger)
