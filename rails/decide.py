@@ -33,7 +33,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from functools import reduce
 from math import gcd
 
-from rails.paypal import AWAITING, Blocked, PayPalRail, RailError, qa, still_awaited
+from rails.paypal import AWAITING, Blocked, PayPalRail, RailError, points_back, qa, still_awaited
 
 # PayPal US, "Invoicing Transaction Rates" (paypal.com/us/business/paypal-business-fees, read 2026-10-14 07:50 CST):
 #   "PayPal Checkout, Pay with Venmo, or PayPal Guest Checkout" 3.49% + fixed fee
@@ -327,7 +327,21 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
     if a == "paypal_send":
         meta, att_id = _claim(con, inv_id, a, when)
         try:
-            if not meta.get("paypal_invoice_id"):        # a draft left by a failed send is reused, never duplicated
+            pid = meta.get("paypal_invoice_id")
+            if pid:                 # a draft left by an earlier run is reused, never duplicated. Did its send go out?
+                inv = rail.get(pid)
+                if not points_back(inv, pid, inv_id):
+                    raise RailError("PayPal invoice does not point back to this Settle invoice")
+                if inv.get("status") != "DRAFT":
+                    # PayPal already sent it: that run's POST went out and its last write was lost. No second /send
+                    # (what PayPal answers to one is not measured); record what PayPal says, and no new touch now.
+                    link = ((inv.get("detail") or {}).get("metadata") or {}).get("recipient_view_url")
+                    _write(con, ("UPDATE invoices SET metadata_json = json_set(json_remove(metadata_json,"
+                                 " '$.paypal_claim'), '$.paypal_sent', json('true')),"
+                                 " pay_link_url = COALESCE(?, pay_link_url) WHERE id = ?", (link, inv_id)),
+                           (UNCLAIM, (att_id,)))
+                    return {"status": "already_sent", "action": a, "paypal_invoice_id": pid}
+            else:
                 meta["paypal_invoice_id"] = rail.create_draft({"id": inv_id, "amount_cents": amount}, debtor, note)
                 _write(con, ("UPDATE invoices SET metadata_json = json_set(metadata_json, '$.paypal_invoice_id', ?)"
                              " WHERE id = ?", (meta["paypal_invoice_id"], inv_id)))      # keeps the claim

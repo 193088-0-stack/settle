@@ -276,6 +276,7 @@ class ExecuteTests(unittest.TestCase):
 
     def test_a_failed_send_reuses_the_draft(self):
         invoice(self.con, "INV-1", "D1", 48000)
+        self.fake.invoice["status"] = "DRAFT"               # PayPal leaves DRAFT only through a good /send
         real = self.fake.__call__
 
         def flaky(method, url, headers, body):
@@ -289,10 +290,50 @@ class ExecuteTests(unittest.TestCase):
             execute(rail, self.con, d, NOTE, NOW)
         self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"})
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0)
-        execute(rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
-        creates = [p for p in self.fake.paths() if p == ("POST", "/v2/invoicing/invoices")]
-        self.assertEqual(len(creates), 1)
+        self.assertEqual(execute(rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)["status"], "done")
+        self.assertEqual([p for p in self.fake.paths() if p[1] != "/v1/oauth2/token"],
+                         [("POST", "/v2/invoicing/invoices"),                       # one draft, then: still a draft?
+                          ("GET", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD"),
+                          ("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/send")])
         self.assertTrue(self.meta()["paypal_sent"])
+
+    def test_after_the_cadence_a_lost_send_is_settled_by_a_get_not_sent_again(self):
+        # The limit R3 left: the POST /send went out, the last write failed, the pending touch held the cadence 7
+        # days, and now plan offers the send again on an invoice PayPal already has as SENT. A GET of the stored
+        # draft settles it: paypal_sent is set from what PayPal says, no second /send, no new touch (the pending one
+        # stays and ends not_placed), and paypal-sync sees the invoice again.
+        invoice(self.con, "INV-1", "D1", 48000)
+        self.fake.invoice["status"] = "DRAFT"
+        d = plan(self.con, NOW)[0]
+        with self._last_write_fails(), self.assertRaises(sqlite3.OperationalError):
+            execute(self.rail, self.con, dict(d), NOTE, NOW)
+        self._age_the_claim()
+        self.assertEqual(self.fake.invoice["status"], "SENT")
+        self.assertEqual(sync_paid(self.rail, self.con), [])                      # skipped while paypal_sent is unset
+        later = NOW + timedelta(days=7)
+        d = plan(self.con, later)[0]
+        self.assertEqual(d["action"], "paypal_send")
+        self.assertEqual(execute(self.rail, self.con, d, NOTE, later),
+                         {"status": "already_sent", "action": "paypal_send", "paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD"})
+        self.assertEqual([p for p in self.fake.paths() if p[1] != "/v1/oauth2/token"],
+                         [("POST", "/v2/invoicing/invoices"),
+                          ("POST", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD/send"),
+                          ("GET", "/v2/invoicing/invoices/INV2-AAAA-BBBB-CCCC-DDDD")])
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True})
+        self.assertEqual(self.con.execute("SELECT ts, json_extract(metadata_json, '$.claim') FROM attempts").fetchall(),
+                         [(NOW.isoformat(), "pending")])                          # only the first run's touch
+        self.assertEqual([r["status"] for r in sync_paid(self.rail, self.con)], ["not_booked"])
+        self.assertEqual(plan(self.con, later + timedelta(minutes=1))[0]["action"], "paypal_remind")
+
+    def test_a_stored_draft_that_does_not_point_back_is_not_sent(self):
+        invoice(self.con, "INV-1", "D1", 48000)
+        self.con.execute("UPDATE invoices SET metadata_json = ? WHERE id = 'INV-1'",
+                         (json.dumps({"paypal_invoice_id": "INV2-OTHER"}),))
+        with self.assertRaisesRegex(RailError, "does not point back"):
+            execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
+        self.assertEqual([p for p in self.fake.paths() if p[0] == "POST" and "/invoicing/" in p[1]], [])
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-OTHER"})
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0)
 
     def test_two_overlapping_runs_send_one_paypal_invoice(self):
         # Ayanami's review of 9f42d80 (1): a second --execute with the same plan runs while this one creates the

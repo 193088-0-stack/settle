@@ -85,9 +85,10 @@ Status: v0, tested offline against PayPal's spec; not yet run against a live san
   reused; a draft created but not stored stays unsent in PayPal). Its pending touch is not: Settle cannot tell
   whether that POST went out, so the touch holds the 7-day cadence (no second email when the write after a good POST
   fails, hole 3a) and is never credited (`not_placed` once its window passes). The price: a run that dies before its
-  POST delays that invoice's next touch by 7 days. Limit: if that was a send whose POST went out, `paypal_sent` stays
-  unset, so after the cadence `plan` offers the send again on an invoice PayPal already has as SENT (what PayPal
-  answers to that is not measured), and `paypal-sync` skips it. Measured with threads and a fake PayPal, and with two
+  POST delays that invoice's next touch by 7 days. For a send, PayPal itself settles the doubt: when the stored
+  draft is reused, the send GETs it first and, if PayPal no longer has it as DRAFT, marks `paypal_sent` from that
+  answer without a second /send (what PayPal answers to one is not measured) and adds no touch (`already_sent`), so
+  `paypal-sync` sees the invoice again; `paypal-sync` skips it only until then. Measured with threads and a fake PayPal, and with two
   OS processes in the review rounds (tools outside the repo). Opt-out, missing consent or missing email block everything, PayPal's own email included; the QA gate
   re-runs on fresh debtor data before every PayPal call. A draft left by a failed send is reused, never duplicated.
 - **Learning:** `resolve_attempts` labels PayPal touches and confirmed handoffs `paid` / `no_answer` by last-touch
