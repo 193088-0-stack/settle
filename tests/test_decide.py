@@ -330,6 +330,18 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(len(reminds), 1)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM attempts WHERE invoice_id = 'INV-1'").fetchone()[0], 1)
 
+    def test_the_claim_reads_cadence_and_sent_again_under_the_lock(self):
+        # A rival run passed execute()'s first checks, then this one finished (touch written, claim released) before
+        # the rival claimed: only the reads under the lock stop it.
+        invoice(self.con, "INV-1", "D1", 48000, sent=True)
+        self.con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel) VALUES (?, 'INV-1', 'D1', 'email')",
+                         (NOW.isoformat(),))
+        with self.assertRaisesRegex(RailError, "cadence"):
+            decide._claim(self.con, "INV-1", "paypal_remind", NOW)
+        with self.assertRaisesRegex(RailError, "already sent"):
+            decide._claim(self.con, "INV-1", "paypal_send", NOW)
+        self.assertNotIn("paypal_claim", self.meta())
+
     def test_remind_calls_remind_once(self):
         invoice(self.con, "INV-1", "D1", 48000, sent=True)
         d = plan(self.con, NOW)[0]
