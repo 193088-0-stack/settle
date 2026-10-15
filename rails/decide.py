@@ -335,9 +335,9 @@ def execute(rail: PayPalRail, con: sqlite3.Connection, d: dict, note: str, now: 
         except Exception:
             _write(con, (RELEASE, (inv_id,)), (UNCLAIM, (att_id,)))      # no email went out: no touch
             raise
-        meta["paypal_sent"] = True                   # the write below stores meta without the claim: released
-        writes.append(("UPDATE invoices SET metadata_json = ?, pay_link_url = ? WHERE id = ?",
-                       (json.dumps(meta), sent.get("href"), inv_id)))
+        meta["paypal_sent"] = True                   # only these two keys change: what others wrote meanwhile stays
+        writes.append(("UPDATE invoices SET metadata_json = json_set(json_remove(metadata_json, '$.paypal_claim'),"
+                       " '$.paypal_sent', json('true')), pay_link_url = ? WHERE id = ?", (sent.get("href"), inv_id)))
     elif a == "paypal_remind":
         if not meta.get("paypal_sent"):
             raise RailError("not sent on PayPal yet: plan is stale")

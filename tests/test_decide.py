@@ -422,6 +422,21 @@ class ExecuteTests(unittest.TestCase):
                          {"paid": 0, "no_answer": 0, "not_placed": 1, "open": 0})
         self.assertEqual(p_pay(self.con, "D1", "email"), (None, 0))
 
+    def test_the_send_keeps_metadata_written_while_it_waits_on_paypal(self):
+        # Hole 3b (R1): the send stored the metadata it read when claiming, whole, over anything written meanwhile.
+        invoice(self.con, "INV-1", "D1", 48000)
+        real = self.fake.__call__
+
+        def other_writer_during_send(method, url, headers, body):
+            if url.endswith("/send"):
+                self.con.execute("UPDATE invoices SET metadata_json = json_set(metadata_json, '$.other', 'kept')"
+                                 " WHERE id = 'INV-1'")
+            return real(method, url, headers, body)
+        execute(PayPalRail("cid", "secret", transport=other_writer_during_send), self.con, plan(self.con, NOW)[0],
+                NOTE, NOW)
+        self.assertEqual(self.meta(), {"paypal_invoice_id": "INV2-AAAA-BBBB-CCCC-DDDD", "paypal_sent": True,
+                                       "other": "kept"})
+
     def test_a_touch_whose_last_write_succeeds_is_no_longer_pending(self):
         invoice(self.con, "INV-1", "D1", 48000, sent=True)
         execute(self.rail, self.con, plan(self.con, NOW)[0], NOTE, NOW)
