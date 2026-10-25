@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -185,8 +186,9 @@ class CliTests(unittest.TestCase):
             path = str(Path(d) / "settle.db")
             con = make_db(path)
             add_invoice(con, "INV-1", "INV2-AAAA")
+            touched = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()  # inside the 7-day window
             con.execute("INSERT INTO attempts (ts, invoice_id, debtor_id, channel, metadata_json) VALUES"
-                        " ('2026-10-14T10:00:00+00:00', 'INV-1', 'DBT-1', 'email', '{\"rail\": \"paypal\"}')")
+                        " (?, 'INV-1', 'DBT-1', 'email', '{\"rail\": \"paypal\"}')", (touched,))
             fake = FakeBook([pp("INV2-AAAA", "INV-1")])
             out = io.StringIO()
             with redirect_stdout(out):
