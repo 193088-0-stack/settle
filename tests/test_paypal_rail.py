@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from rails import paypal  # noqa: E402
 from rails.paypal import Blocked, PayPalRail, RailError, book_payment, build_invoice, handle_webhook, money, qa, to_cents  # noqa: E402
+from rails.fake_paypal import FakePayPal  # noqa: E402,F401  (tests import it from here)
 from rails.schema_check import validate  # noqa: E402
 
 NOTE = ("Hola, soy un asistente de IA de Acme Distribución. Su factura INV-0101 de $480.00 sigue abierta. "
@@ -24,37 +25,6 @@ DEBTOR = {"id": "DBT-1", "name": "Padilla SA", "contact_email": "pagos@padilla.e
 INVOICE = {"id": "INV-0101", "amount_cents": 48000}
 SIG = {"PAYPAL-AUTH-ALGO": "SHA256withRSA", "PAYPAL-CERT-URL": "https://api.sandbox.paypal.com/v1/notifications/certs/CERT-1",
        "PAYPAL-TRANSMISSION-ID": "t-1", "PAYPAL-TRANSMISSION-SIG": "c2ln", "PAYPAL-TRANSMISSION-TIME": "2026-10-14T13:00:00Z"}
-
-
-class FakePayPal:
-    """Records every call; answers like the sandbox would (shapes from vendor/paypal/*.json)."""
-
-    def __init__(self):
-        self.calls = []
-        self.invoice = {"id": "INV2-AAAA-BBBB-CCCC-DDDD", "status": "DRAFT", "detail": {"reference": "INV-0101", "currency_code": "USD"}}
-        self.verification = "SUCCESS"
-        self.oauth_status = 200
-
-    def __call__(self, method, url, headers, body):
-        path = url.replace(paypal.SANDBOX, "")
-        self.calls.append((method, path, headers, body))
-        if path == "/v1/oauth2/token":
-            return self.oauth_status, json.dumps({"access_token": "A21-token", "expires_in": 32400}).encode()
-        if path == "/v2/invoicing/invoices" and method == "POST":
-            return 201, json.dumps(self.invoice).encode()
-        if path.endswith("/send"):
-            self.invoice["status"] = "SENT"
-            return 200, json.dumps({"href": "https://www.sandbox.paypal.com/invoice/p/#X"}).encode()
-        if path.endswith("/remind"):
-            return 204, b""
-        if path == "/v1/notifications/verify-webhook-signature":
-            return 200, json.dumps({"verification_status": self.verification}).encode()
-        if method == "GET" and path.startswith("/v2/invoicing/invoices/"):
-            return 200, json.dumps(self.invoice).encode()
-        return 404, b"{}"
-
-    def paths(self):
-        return [(m, p) for m, p, _, _ in self.calls]
 
 
 def make_db():
