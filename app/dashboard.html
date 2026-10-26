@@ -137,6 +137,9 @@
     .pnl-hero { padding: 20px; }
     .pnl-hero .value { font-size: 2.75rem; }
     .row, .charts { grid-template-columns: 1fr; }
+    .pp-table { font-size: 0.7rem; }
+    .pp-table th, .pp-table td { padding: 6px 3px; letter-spacing: 0; }
+    .pp-table th:nth-child(2), .pp-table td:nth-child(2), .pp-table th:nth-child(3), .pp-table td:nth-child(3), .pp-reason { display: none; }
   }
 
   footer {
@@ -197,7 +200,7 @@
   <h3>PayPal Invoicing v2 · invoices and decisions</h3>
   <div class="pp-wrap">
     <table class="pp-table">
-      <thead><tr><th>invoice</th><th>debtor</th><th>amount</th><th>PayPal</th><th>decision</th><th>EV</th><th>loss avoided</th></tr></thead>
+      <thead><tr><th>invoice</th><th>debtor</th><th>amount</th><th>PayPal</th><th>decision</th><th>EV</th><th>avoided</th></tr></thead>
       <tbody id="pp-tbody"><tr><td colspan="7">no PayPal data yet: run scripts/demo-paypal.py</td></tr></tbody>
     </table>
   </div>
@@ -277,7 +280,7 @@ async function loadPayPal() {
       const x = i.decision;
       return `<tr><td>${esc(i.invoice_id)}</td><td>${esc(i.debtor)}</td><td class="num">${fmtUSD(i.amount_usd)}</td>` +
         `<td><span class="pp-state ${esc(i.state)}">${esc(i.state)}</span></td>` +
-        `<td>${x ? esc(x.action) + ' · ' + esc(x.reason) : '—'}</td>` +
+        `<td>${x ? esc(x.action) + '<span class="pp-reason"> · ' + esc(x.reason) + '</span>' : '—'}</td>` +
         `<td class="num">${x && x.ev_usd !== null ? fmtUSD(x.ev_usd) : '—'}</td>` +
         `<td class="num">${i.loss_avoided_usd ? fmtUSD(i.loss_avoided_usd) : '—'}</td></tr>`;
     }).join('');
