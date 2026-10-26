@@ -11,6 +11,38 @@
   <img alt="License" src="https://img.shields.io/badge/license-MIT-4a5568?style=flat-square">
 </p>
 
+## PayPal AI Hackathon: run the demo
+
+Settle collects overdue invoices through PayPal Invoicing v2: it decides per invoice whether a touch is worth its cost
+(expected value, with PayPal's fee and a budget), sends the PayPal invoice with a short AI-disclosed note, books the
+payment from PayPal's webhook once, and learns from what got paid. The demo plays that whole flow in under a second.
+
+```bash
+git clone https://github.com/Enrique-Omen/settle && cd settle
+git checkout paypal-demo          # until the PayPal rail is merged into the default branch
+python3 scripts/demo-paypal.py    # standard library only (tested on Python 3.12): no pip, no PayPal account, no network
+```
+
+It prints each step with its amounts: the plan (EV per touch, the touch chosen, the expected loss avoided on what it
+refuses), `create_draft` and `send`, an `INVOICING.INVOICE.PAID` webhook (a forged signature is rejected, the real one
+books once, a replay books 0), and a sync that books 0. The last lines give the path of the SQLite DB it created.
+
+- **Fake:** PayPal's answers (`rails/fake_paypal.py`, the same fake the tests use), the clock (the first touches are
+  played 8 days ago so a second touch is due), the seeded debtors and history (`scripts/seed_history.py`, simulated and
+  labeled), and the AI note: in this mode it is the fixed template, no model is called.
+- **Real:** all of Settle's code that decides, gates, sends and books (`rails/`), run against a real SQLite DB.
+- **`--sandbox`:** `python3 scripts/demo-paypal.py --sandbox` uses a real PayPal sandbox account instead of the fake.
+  It reads the sandbox client id and client secret from the environment or from
+  `/etc/omen/agentes/paypal-sandbox.env` (names in `rails/env.py`) and exits with code 2 and a message if they are
+  missing. It sends the first touches only; a sandbox buyer pays by hand, then `scripts/paypal-sync.py --db <path>`
+  books it. With an Anthropic key set, the note is drafted by Claude behind the deterministic gate.
+- **Status:** not yet run against a live sandbox account. The rail is tested offline against PayPal's published spec;
+  see `docs/PAYPAL-RAIL.md` for what is not verified.
+- **Dashboard (optional):** it needs `fastapi`, `uvicorn` and `stripe` (the sidecar imports `stripe`):
+  `SETTLE_DB=<path printed by the demo> .venv/bin/uvicorn sidecar:app --app-dir app --port 8444`, as in Quick start.
+  Not tried against the demo DB yet. Without those packages, `sqlite3 <path> 'select * from ledger'` shows the same books.
+- **Tests:** `python3 -m unittest discover -s tests` (10 tests skip when `fastapi`, `httpx` or `stripe` are missing).
+
 Most collection bots send more messages when a debtor doesn't pay. Settle does the opposite: it
 prices every action before taking it. It chases overdue B2B invoices by email, SMS or AI voice call,
 pays for its own usage (Twilio, ElevenLabs, LLM inference) out of a live ledger, and takes a real
