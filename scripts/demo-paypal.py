@@ -189,7 +189,7 @@ def main(argv=None, rail_factory=PayPalRail) -> int:
         print(f"    next: pay a sent invoice with a sandbox buyer account, then: python3 scripts/paypal-sync.py --db {path}")
     con.close()
 
-    print(f"\nDB: {path}\nDashboard: see README (needs fastapi, uvicorn and stripe). Or: sqlite3 {path} 'select * from ledger where is_seed = 0'")
+    print(f"\nDB: {path}\nDashboard: see For judges in the README (needs fastapi and uvicorn). Or: sqlite3 {path} 'select * from ledger where is_seed = 0'")
     return 1 if errors or (fake and delta) else 0
 
 

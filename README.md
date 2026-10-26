@@ -40,10 +40,25 @@ nothing more. The last lines give the path of the SQLite DB it created.
   template; add `--ai` (needs an Anthropic key, otherwise exit 2) to have Claude draft it behind the deterministic gate.
 - **Status:** not yet run against a live sandbox account. The rail is tested offline against PayPal's published spec;
   see `docs/PAYPAL-RAIL.md` for what is not verified.
-- **Dashboard (optional):** it needs `fastapi`, `uvicorn` and `stripe` (the sidecar imports `stripe`):
-  `SETTLE_DB=<path printed by the demo> .venv/bin/uvicorn sidecar:app --app-dir app --port 8444`, as in Quick start.
-  Not tried against the demo DB yet. Without those packages, `sqlite3 <path> 'select * from ledger'` shows the same books.
-- **Tests:** `python3 -m unittest discover -s tests` (10 tests skip when `fastapi`, `httpx` or `stripe` are missing).
+- **Dashboard:** see "For judges" below. It needs `fastapi` and `uvicorn` (`requirements.txt`); `stripe` only for the Stripe webhook.
+- **Tests:** `.venv/bin/python -m unittest discover -s tests` (after the install below; with only the standard library the
+  web tests skip).
+
+## For judges: see the dashboard in 3 commands
+
+From a clean clone (Python 3.11 or newer). Nothing leaves the machine: no PayPal account, no keys. The page loads Chart.js from a CDN, so only the two charts need internet; the table does not.
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python scripts/demo-paypal.py --db demo.db
+SETTLE_DB=demo.db .venv/bin/uvicorn sidecar:app --app-dir app --port 8444
+```
+
+Open <http://127.0.0.1:8444>. The "PayPal Invoicing v2" table lists each invoice with its PayPal state (draft, sent or paid),
+the decision Settle recorded (action, reason, expected value after PayPal's fee) and the expected loss it avoided by not
+sending; the P&L and revenue figures show the payment booked from the verified webhook. The PayPal answers are the fake
+described above and the debtors are simulated seed data. The charts of the last 30 days are an illustration, not data from this DB.
+`curl http://127.0.0.1:8444/api/paypal` returns the same table as JSON. `--db` must not exist: delete `demo.db` to run again.
 
 Most collection bots send more messages when a debtor doesn't pay. Settle does the opposite: it
 prices every action before taking it. It chases overdue B2B invoices by email, SMS or AI voice call,

@@ -21,7 +21,6 @@ from typing import Dict, List
 from fastapi import FastAPI, Request, HTTPException, Header
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-import stripe  # pip install stripe
 
 # === Config ===
 DB_PATH = os.getenv('SETTLE_DB', str(Path(__file__).parent / 'settle.db'))
@@ -31,7 +30,6 @@ EVENT_TOKEN = os.getenv('SETTLE_EVENT_TOKEN', '')           # protects /event an
 STATIC_DIR = Path(os.getenv('SETTLE_STATIC', str(Path(__file__).parent / 'static')))
 STATIC_DIR.mkdir(exist_ok=True, parents=True)
 
-stripe.api_key = STRIPE_KEY
 app = FastAPI(title='Settle sidecar')
 app.mount('/static', StaticFiles(directory=str(STATIC_DIR)), name='static')
 
@@ -119,6 +117,8 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None),
         except Exception:
             raise HTTPException(400, 'invalid_body')
     else:
+        import stripe  # only the Stripe rail needs it (pip install stripe)
+        stripe.api_key = STRIPE_KEY
         try:
             event = stripe.Webhook.construct_event(body, stripe_signature, WEBHOOK_SECRET)
         except Exception as e:
@@ -161,10 +161,20 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(None),
 
 # === PayPal webhook (sandbox; app/paypal_webhook.py -> rails/paypal.py) ===
 from paypal_webhook import make_router as paypal_router  # noqa: E402
+from paypal_view import snapshot as paypal_snapshot  # noqa: E402
 
 app.include_router(paypal_router(lambda: DB_PATH, broadcast,
                                  lambda: {'running_pnl_usd': running_pnl_cents() / 100,
                                           'cost_per_recovery_7d': cost_per_recovery_7d()}))
+
+
+@app.get('/api/paypal')
+async def paypal_state():
+    con = db()
+    try:
+        return paypal_snapshot(con)
+    finally:
+        con.close()
 
 
 # === SSE dashboard stream ===

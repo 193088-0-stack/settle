@@ -119,6 +119,26 @@
   .event .kind.qa { background: rgba(243,156,18,0.2); color: var(--amber); }
   .event .kind.guardrail { background: rgba(231,76,60,0.3); color: var(--red); }
 
+  .pp-wrap { overflow-x: auto; }
+  .pp-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; white-space: nowrap; }
+  .pp-table th { text-align: left; color: var(--muted); font-size: 0.7rem; letter-spacing: 0.05em; text-transform: uppercase; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .pp-table td { padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  .pp-table td.num { text-align: right; font-feature-settings: 'tnum'; }
+  .pp-state { padding: 2px 6px; border-radius: 4px; font-size: 0.7rem; text-transform: uppercase; }
+  .pp-state.paid { background: rgba(46,204,113,0.2); color: var(--green); }
+  .pp-state.sent { background: rgba(52,152,219,0.2); color: var(--blue); }
+  .pp-state.draft, .pp-state.open { background: rgba(243,156,18,0.2); color: var(--amber); }
+  .pp-sum { color: var(--muted); font-size: 0.8rem; margin-top: 12px; }
+  .pp-sum b { color: var(--green); }
+
+  @media (max-width: 700px) {
+    body { padding: 12px; }
+    header { flex-direction: column; gap: 8px; }
+    .pnl-hero { padding: 20px; }
+    .pnl-hero .value { font-size: 2.75rem; }
+    .row, .charts { grid-template-columns: 1fr; }
+  }
+
   footer {
     text-align: center; color: var(--muted); font-size: 0.75rem; margin-top: 24px;
   }
@@ -171,6 +191,17 @@
     <canvas id="chart-cost"></canvas>
     <div class="seed-note">la línea baja = el agente aprende cuál canal funciona por deudor</div>
   </div>
+</div>
+
+<div class="card" style="margin-bottom:16px;">
+  <h3>PayPal Invoicing v2 · invoices and decisions</h3>
+  <div class="pp-wrap">
+    <table class="pp-table">
+      <thead><tr><th>invoice</th><th>debtor</th><th>amount</th><th>PayPal</th><th>decision</th><th>EV</th><th>loss avoided</th></tr></thead>
+      <tbody id="pp-tbody"><tr><td colspan="7">no PayPal data yet: run scripts/demo-paypal.py</td></tr></tbody>
+    </table>
+  </div>
+  <p class="pp-sum" id="pp-sum"></p>
 </div>
 
 <div class="decision-card" id="decision">
@@ -234,6 +265,26 @@ async function loadHistoricalCharts() {
   chartCost.data.labels = labels;
   chartCost.data.datasets[0].data = costData;
   chartCost.update();
+}
+
+async function loadPayPal() {
+  const r = await fetch('/api/paypal');
+  if (!r.ok) return;
+  const d = await r.json();
+  const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  if (d.invoices.length) {
+    document.getElementById('pp-tbody').innerHTML = d.invoices.map(i => {
+      const x = i.decision;
+      return `<tr><td>${esc(i.invoice_id)}</td><td>${esc(i.debtor)}</td><td class="num">${fmtUSD(i.amount_usd)}</td>` +
+        `<td><span class="pp-state ${esc(i.state)}">${esc(i.state)}</span></td>` +
+        `<td>${x ? esc(x.action) + ' · ' + esc(x.reason) : '—'}</td>` +
+        `<td class="num">${x && x.ev_usd !== null ? fmtUSD(x.ev_usd) : '—'}</td>` +
+        `<td class="num">${i.loss_avoided_usd ? fmtUSD(i.loss_avoided_usd) : '—'}</td></tr>`;
+    }).join('');
+  }
+  document.getElementById('pp-sum').innerHTML =
+    `paid via PayPal <b>${fmtUSD(d.paid_usd)}</b> · expected loss avoided by not sending <b>${fmtUSD(d.loss_avoided_usd)}</b>`;
+  return d;
 }
 
 function appendEvent(ev) {
@@ -337,6 +388,7 @@ function handleEvent(ev) {
     const rev = (parseFloat(document.getElementById('rev7d').textContent.replace(/[^0-9.]/g,'')) || 0) + ev.recovery_usd + ev.commission_usd;
     document.getElementById('rev7d').textContent = fmtUSD(rev);
     updateCostChart(ev);
+    loadPayPal();
   } else if (ev.type === 'spend') {
     if (ev.running_pnl_usd !== undefined) {
       document.getElementById('pnl').textContent = fmtUSD(ev.running_pnl_usd);
@@ -411,6 +463,7 @@ window.__demo = async function() {
 
 initCharts();
 loadHistoricalCharts();
+loadPayPal().then(d => { if (d) document.getElementById('rev7d').textContent = fmtUSD(d.paid_usd); });
 connectSSE();
 
 if (new URLSearchParams(location.search).get('demo') === '1') {

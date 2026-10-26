@@ -140,10 +140,6 @@ class WebhookRouteTests(unittest.TestCase):
 @unittest.skipUnless(HAVE_WEB, "fastapi/httpx not installed (pip install fastapi httpx)")
 class SidecarWiringTests(unittest.TestCase):
     def test_the_sidecar_serves_the_paypal_route_and_refuses_until_configured(self):
-        try:
-            import stripe  # noqa: F401  (the sidecar imports it at module level)
-        except ImportError:
-            self.skipTest("stripe not installed (the sidecar needs it)")
         import rails.env as env
         saved = {k: os.environ.pop(k, None) for k in ("PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "PAYPAL_WEBHOOK_ID")}
         old_file = env.PAYPAL_ENV

@@ -1,0 +1,6 @@
+# Dashboard sidecar and its tests (the demo and the rails/ code need none of these: standard library only).
+# Versions are the ones the suite was run with (Python 3.12). `stripe` is needed only for the Stripe webhook:
+# pip install stripe
+fastapi==0.162.0
+uvicorn==0.54.0
+httpx==0.28.1
