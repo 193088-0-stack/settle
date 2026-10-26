@@ -152,11 +152,11 @@
 <header>
   <div>
     <h1>SETTLE · autonomous AR agent</h1>
-    <div class="tag">Hermes Agent · Nemotron 3 Ultra · NemoClaw · Stripe</div>
+    <div class="tag">PayPal Invoicing v2 · Claude Haiku 5.5 · policy.yaml guardrails</div>
   </div>
   <div style="text-align:right;">
-    <div class="tag">live at <code><TAILSCALE_FUNNEL_DOMAIN>:10000</code></div>
-    <div class="tag badge-sandbox" id="sandbox-badge" style="margin-top:6px;">🛡️ NemoClaw sandbox: active</div>
+    <div class="tag">local demo at <code>127.0.0.1:8444</code></div>
+    <div class="tag badge-sandbox" id="sandbox-badge" style="margin-top:6px;">🛡️ policy guardrails: active</div>
   </div>
 </header>
 
@@ -187,12 +187,12 @@
   <div class="chart-card">
     <div class="label">revenue per day (last 30 days)</div>
     <canvas id="chart-revenue"></canvas>
-    <div class="seed-note">⚠ últimos 30 días = simulación del aprendizaje del agente · día actual = en vivo</div>
+    <div class="seed-note">⚠ illustration: the last 30 days are simulated · today is live</div>
   </div>
   <div class="chart-card">
     <div class="label">cost per $ recovered (7d rolling) ← compounding moat</div>
     <canvas id="chart-cost"></canvas>
-    <div class="seed-note">la línea baja = el agente aprende cuál canal funciona por deudor</div>
+    <div class="seed-note">the line falls as the agent learns which channel works per debtor</div>
   </div>
 </div>
 
@@ -208,7 +208,7 @@
 </div>
 
 <div class="decision-card" id="decision">
-  <h3 id="decision-title">DECISIÓN del agente</h3>
+  <h3 id="decision-title">Agent DECISION</h3>
   <table class="decision-table">
     <thead><tr><th>canal</th><th>P(pago)</th><th>costo</th><th>valor</th></tr></thead>
     <tbody id="decision-tbody"></tbody>
@@ -218,11 +218,11 @@
 
 <div class="events" id="events">
   <h3>event log (live)</h3>
-  <div class="event"><span class="ts">--:--</span><span class="kind">init</span>esperando webhooks...</div>
+  <div class="event"><span class="ts">--:--</span><span class="kind">init</span>waiting for webhooks...</div>
 </div>
 
 <footer>
-  Settle · Open source: github.com/settle-skills · Powered by Hermes Agent · Powered by NVIDIA · Powered by Stripe
+  Settle · open source (MIT) · PayPal sandbox rail · invoice notes drafted by Claude, numbers decided by code
 </footer>
 
 <script>
@@ -306,7 +306,7 @@ function appendEvent(ev) {
     kindHtml = '<span class="kind decision">DECIDE</span>';
     const chosenOpt = (ev.options || []).find(o => o.channel === ev.chosen);
     const valor = chosenOpt ? fmtUSD(chosenOpt.valor_usd) : '';
-    const downgrade = ev.downgraded_from ? ` (bajó de ${ev.downgraded_from})` : '';
+    const downgrade = ev.downgraded_from ? ` (down from ${ev.downgraded_from})` : '';
     body = `${ev.debtor_name} → ${ev.chosen}${downgrade} · valor ${valor}`;
   } else if (ev.type === 'guardrail') {
     kindHtml = '<span class="kind guardrail">GUARDRAIL</span>';
@@ -341,7 +341,7 @@ function updateCostChart(ev) {
 function showDecision(ev) {
   const card = document.getElementById('decision');
   document.getElementById('decision-title').textContent =
-    `DECISIÓN del agente — ${ev.debtor_name} (factura ${fmtUSD(ev.invoice_amount_usd)})`;
+    `Agent DECISION — ${ev.debtor_name} (invoice ${fmtUSD(ev.invoice_amount_usd)})`;
   const tbody = document.getElementById('decision-tbody');
   tbody.innerHTML = '';
   (ev.options || []).forEach(opt => {
@@ -358,8 +358,8 @@ function showDecision(ev) {
   });
   const caption = document.getElementById('decision-caption');
   caption.textContent = ev.downgraded_from
-    ? `Bajó de ${ev.downgraded_from} → ${ev.chosen}: mayor valor esperado neto para este deudor.`
-    : `Eligió ${ev.chosen}.`;
+    ? `Down from ${ev.downgraded_from} → ${ev.chosen}: higher net expected value for this debtor.`
+    : `Chose ${ev.chosen}.`;
   card.classList.add('show');
 }
 
@@ -444,7 +444,7 @@ window.__demo = async function() {
     debtor_name: 'Comercializadora Rivas SA',
     blocked: true,
     reason: 'opt_out',
-    message: 'Deudor solicitó opt-out el 2026-06-18. Contacto bloqueado por policy.'
+    message: 'Debtor opted out on 2026-06-18. Contact blocked by policy.'
   });
   await sleep(1500);
   handleEvent({
