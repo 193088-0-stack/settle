@@ -5,7 +5,9 @@
 <p>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square&logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-SSE-009688?style=flat-square&logo=fastapi&logoColor=white">
-  <img alt="Stripe" src="https://img.shields.io/badge/Stripe-Connect_·_live_mode-635bff?style=flat-square&logo=stripe&logoColor=white">
+  <img alt="PayPal" src="https://img.shields.io/badge/PayPal-Invoicing_v2_·_sandbox-003087?style=flat-square&logo=paypal&logoColor=white">
+  <img alt="Claude" src="https://img.shields.io/badge/Claude-invoice_notes-d97757?style=flat-square&logo=anthropic&logoColor=white">
+  <img alt="Stripe" src="https://img.shields.io/badge/Stripe-June_rail-635bff?style=flat-square&logo=stripe&logoColor=white">
   <img alt="Twilio" src="https://img.shields.io/badge/Twilio-voice-f22f46?style=flat-square&logo=twilio&logoColor=white">
   <img alt="Sandbox" src="https://img.shields.io/badge/egress-allowlisted-2f855a?style=flat-square&logo=docker&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-4a5568?style=flat-square">
@@ -46,7 +48,7 @@ nothing more. The last lines give the path of the SQLite DB it created.
 
 ## For judges: see the dashboard in 3 commands
 
-From a clean clone (Python 3.11 or newer). Nothing leaves the machine: no PayPal account, no keys. The page loads Chart.js from a CDN, so only the two charts need internet; the table does not.
+From a clean clone (Python 3.11 or newer). Nothing leaves the machine: no PayPal account, no keys. Chart.js 4.4.0 (MIT) is vendored in `app/static/`, so the page works offline too.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
@@ -67,8 +69,10 @@ success commission through Stripe. When contacting a debtor is expected to cost 
 recovers, **it downgrades the channel or skips the outreach entirely** — and books the loss it
 avoided.
 
-Built solo in about a week for **Hermes Agent — Accelerated Business**, a hackathon by
-NVIDIA × Stripe × Nous Research (June 2026). It did not place; the economics engine and the egress
+We built the first version in June 2026 for **Hermes Agent — Accelerated Business**, a hackathon by
+NVIDIA × Stripe × Nous Research, where it did not place. For the PayPal AI Hackathon (October 2026) we
+added the PayPal Invoicing v2 rail, its demo and the dashboard card (see "PayPal AI Hackathon" above).
+The sections below describe the June version (Stripe, Twilio); the economics engine and the egress
 sandbox are the parts worth reading.
 
 ## Why it exists
