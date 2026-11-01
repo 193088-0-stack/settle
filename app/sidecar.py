@@ -75,14 +75,6 @@ def running_pnl_cents() -> int:
     return n
 
 
-def recurring_monthly_cents() -> int:
-    con = db()
-    n = con.execute("""SELECT COALESCE(SUM(monthly_cents), 0) FROM subscriptions
-                       WHERE active=1""").fetchone()[0]
-    con.close()
-    return n
-
-
 def stripe_mode() -> str:
     """live / test / none — para blindar el criterio 'cero modo test en cámara'."""
     if STRIPE_KEY.startswith('sk_live'):
@@ -189,7 +181,6 @@ async def sse():
             'type': 'init',
             'running_pnl_usd': running_pnl_cents() / 100,
             'cost_per_recovery_7d': cost_per_recovery_7d(),
-            'recurring_monthly_usd': recurring_monthly_cents() / 100
         }
         yield f"data: {json.dumps(initial)}\n\n"
         try:
