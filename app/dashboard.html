@@ -216,7 +216,7 @@ function initCharts() {
     data: { labels: [], datasets: [{ label: 'Revenue', data: [], borderColor: '#2ecc71', backgroundColor: 'rgba(46,204,113,0.1)', fill: true, tension: 0.3 }] },
     options: { responsive: true, maintainAspectRatio: true, plugins: {legend: {display: false}}, scales: {x: {grid: {color: '#2a2a35'}}, y: {grid: {color: '#2a2a35'}}} }
   });
-  // Cost per recovery chart (la curva que BAJA — moat compuesto)
+  // Cost per recovery chart (simulated illustration)
   chartCost = new Chart(document.getElementById('chart-cost'), {
     type: 'line',
     data: { labels: [], datasets: [{ label: 'Cost ratio', data: [], borderColor: '#3498db', backgroundColor: 'rgba(52,152,219,0.1)', fill: true, tension: 0.3 }] },
@@ -302,7 +302,7 @@ function appendEvent(ev) {
 }
 
 function updateCostChart(ev) {
-  // Live "moat curve": append the real cost_per_recovery_7d from the earn payload.
+  // Live point: append the real cost_per_recovery_7d from the earn payload.
   if (ev.cost_per_recovery_7d === null || ev.cost_per_recovery_7d === undefined) return;
   const now = new Date().toTimeString().slice(0,8);
   chartCost.data.labels.push(now);
