@@ -3,7 +3,7 @@
 **An autonomous accounts-receivable agent that collects overdue invoices, and knows when not to.**
 
 <p>
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square&logo=python&logoColor=white">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776ab?style=flat-square&logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-SSE-009688?style=flat-square&logo=fastapi&logoColor=white">
   <img alt="PayPal" src="https://img.shields.io/badge/PayPal-Invoicing_v2_·_sandbox-003087?style=flat-square&logo=paypal&logoColor=white">
   <img alt="Claude" src="https://img.shields.io/badge/Claude-invoice_notes-d97757?style=flat-square&logo=anthropic&logoColor=white">
@@ -20,7 +20,7 @@ Settle collects overdue invoices through PayPal Invoicing v2: it decides per inv
 payment from PayPal's webhook once, and learns from what got paid. The demo plays that whole flow in under a second.
 
 ```bash
-git clone https://github.com/Enrique-Omen/settle && cd settle
+git clone -b paypal-dashboard https://github.com/Enrique-Omen/settle && cd settle
 python3 scripts/demo-paypal.py    # standard library only (tested on Python 3.12): no pip, no PayPal account, no network
 ```
 
@@ -61,6 +61,7 @@ the decision Settle recorded (action, reason, expected value after PayPal's fee)
 sending; the "booked (lifetime)" and "revenue 7d" figures come from the payment confirmed by the verified webhook. The PayPal answers are the fake
 described above and the debtors are simulated seed data. The charts of the last 30 days are an illustration, not data from this DB.
 `curl http://127.0.0.1:8444/api/paypal` returns the same table as JSON. `--db` must not exist: delete `demo.db` to run again.
+The "policy guardrails" badge refers to the June egress sandbox (`security/`), which this path does not run.
 
 Most collection bots send more messages when a debtor doesn't pay. Settle does the opposite: it
 prices every action before taking it. It chases overdue B2B invoices by email, SMS or AI voice call,
@@ -179,7 +180,7 @@ third-party consumer debt collection.
 The business, its debtors and their invoices are **seeded demo data**
 ([`scripts/seed_history.py`](scripts/seed_history.py)), self-owned and consenting, not third
 parties. The economics engine, the Stripe integration (live mode, real webhook, real commission),
-the voice pipeline and the egress sandbox are real. Nothing here simulates a payment.
+the voice pipeline and the egress sandbox are real. In the June Stripe rail nothing simulates a payment; the PayPal demo above runs on the local fake described in "run the demo".
 
 ## Docs
 
