@@ -58,7 +58,7 @@ SETTLE_DB=demo.db .venv/bin/uvicorn sidecar:app --app-dir app --port 8444
 
 Open <http://127.0.0.1:8444>. The "PayPal Invoicing v2" table lists each invoice with its PayPal state (draft, sent or paid),
 the decision Settle recorded (action, reason, expected value after PayPal's fee) and the expected loss it avoided by not
-sending; the P&L and revenue figures show the payment booked from the verified webhook. The PayPal answers are the fake
+sending; the "booked (lifetime)" and "revenue 7d" figures come from the payment confirmed by the verified webhook. The PayPal answers are the fake
 described above and the debtors are simulated seed data. The charts of the last 30 days are an illustration, not data from this DB.
 `curl http://127.0.0.1:8444/api/paypal` returns the same table as JSON. `--db` must not exist: delete `demo.db` to run again.
 
