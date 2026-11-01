@@ -42,7 +42,7 @@
   .pnl-hero .value.positive { color: var(--green); }
   .pnl-hero .value.negative { color: var(--red); }
 
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .row { display: grid; grid-template-columns: 1fr; gap: 16px; margin-bottom: 16px; }
   .card {
     background: var(--card); border: 1px solid var(--border);
     border-radius: 12px; padding: 20px;
@@ -51,15 +51,6 @@
   .stat { font-size: 1.75rem; font-weight: 600; font-feature-settings: 'tnum'; }
   .stat.delta { color: var(--green); font-size: 1rem; }
   .stat.delta.down { color: var(--red); }
-
-  .bills { padding: 12px 0; }
-  .bills .bill {
-    display: flex; justify-content: space-between; padding: 8px 0;
-    border-bottom: 1px solid var(--border); font-size: 0.9rem;
-  }
-  .bills .bill:last-child { border-bottom: none; }
-  .bills .bill .name { color: var(--fg); }
-  .bills .bill .amt { color: var(--amber); font-weight: 600; }
 
   .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
   .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
@@ -98,11 +89,6 @@
     padding: 2px 8px; display: inline-block;
   }
   .badge-sandbox.pulse { color: var(--red); border-color: var(--red); animation: gr-flash 0.6s ease-in-out 3; }
-
-  .bills .bill.total {
-    border-top: 1px solid var(--border); margin-top: 4px; padding-top: 10px; font-weight: 700;
-  }
-  .bills .bill.total .amt { color: var(--green); }
 
   .events {
     background: var(--card); border: 1px solid var(--border);
@@ -163,7 +149,7 @@
 <div class="guardrail-toast" id="guardrail-toast"></div>
 
 <div class="pnl-hero">
-  <div class="label">running P&L (lifetime)</div>
+  <div class="label">booked (lifetime)</div>
   <div class="value positive" id="pnl">$ 0.00</div>
 </div>
 
@@ -171,15 +157,6 @@
   <div class="card">
     <h3>revenue 7d</h3>
     <div class="stat" id="rev7d">$ 0.00</div>
-  </div>
-  <div class="card">
-    <h3>recurring bills (monthly)</h3>
-    <div class="bills" id="bills">
-      <div class="bill"><span class="name">Twilio number MX</span><span class="amt">$1.00 / mo</span></div>
-      <div class="bill"><span class="name">Tailscale Funnel</span><span class="amt">$0.00 / mo</span></div>
-      <div class="bill"><span class="name">ElevenLabs free tier</span><span class="amt">$0.00 / mo</span></div>
-      <div class="bill total"><span class="name">Total (live)</span><span class="amt" id="bills-total-amt">$ 0.00 / mo</span></div>
-    </div>
   </div>
 </div>
 
@@ -190,9 +167,9 @@
     <div class="seed-note">⚠ illustration: the last 30 days are simulated · today is live</div>
   </div>
   <div class="chart-card">
-    <div class="label">cost per $ recovered (7d rolling) ← compounding moat</div>
+    <div class="label">cost per $ recovered (7d rolling)</div>
     <canvas id="chart-cost"></canvas>
-    <div class="seed-note">the line falls as the agent learns which channel works per debtor</div>
+    <div class="seed-note">illustration: simulated</div>
   </div>
 </div>
 
@@ -382,10 +359,6 @@ function showGuardrail(ev) {
 function handleEvent(ev) {
   if (ev.type === 'init') {
     document.getElementById('pnl').textContent = fmtUSD(ev.running_pnl_usd);
-    const billsTotal = document.getElementById('bills-total-amt');
-    if (billsTotal && ev.recurring_monthly_usd !== undefined) {
-      billsTotal.textContent = fmtUSD(ev.recurring_monthly_usd) + ' / mo';
-    }
   } else if (ev.type === 'earn') {
     document.getElementById('pnl').textContent = fmtUSD(ev.running_pnl_usd);
     const rev = (parseFloat(document.getElementById('rev7d').textContent.replace(/[^0-9.]/g,'')) || 0) + ev.recovery_usd + ev.commission_usd;
